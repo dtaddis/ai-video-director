@@ -1,0 +1,277 @@
+"""The director: a language model reads what happened in each event (what the vision
+model saw, who was there, what was said and by whom) and decides what the film
+should be about.
+
+It works in two passes so that a model with a modest context window can do it.
+First each event is read on its own: it gets a title, a one-line summary, an
+importance, and a rating for every candidate moment. Then the whole year is laid
+out as one line per event, and each event is given its share of the film.
+
+The model only ever chooses between moments the signal analysis proposed, so
+speech is still cut on sentence boundaries and video on steady stretches."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from . import edit, llm, understand
+
+CATEGORIES = ["birthday", "celebration_or_festival", "trip_or_holiday", "school_or_performance", "milestone_or_first",
+              "day_out", "everyday_life", "other"]
+EVENT_SCHEMA = llm.obj(
+    title={"type": "string"},
+    summary={"type": "string"},
+    category={"type": "string", "enum": CATEGORIES},
+    importance={"type": "integer", "minimum": 1, "maximum": 5},
+    ratings={"type": "array", "items": llm.obj(id={"type": "string"}, rating={"type": "integer", "minimum": 1, "maximum": 5})},
+)
+YEAR_SCHEMA = llm.obj(
+    story={"type": "string"},
+    headline={"type": "array", "items": {"type": "integer"}},
+    supporting={"type": "array", "items": {"type": "integer"}},
+    leave_out={"type": "array", "items": {"type": "integer"}},
+)
+# An event's share of the film by the place the director gave it.
+HEADLINE, SUPPORTING, LEFT_OUT = 10.0, 5.0, 0.0
+
+EVENT_SYSTEM = """You are helping a family choose the highlights for their film of the year.
+{brief}
+You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known), and candidate moments with ids like m3.
+
+Reply with:
+- title: at most 6 words and specific to what happened ("Sixth birthday party at home", "Learning to ride without stabilisers"), never generic ("Family time"). Say "first" only if the words spoken or the descriptions say it was a first time.
+- summary: one sentence saying what happened. Describe only what the descriptions and speech support; do not embroider.
+- category: the best fit. Use school_or_performance only for school, nursery, a class, a show or a recital.
+- importance: how much this event belongs in the film of the year. Be strict: in a whole year only a handful of events are a 5, and most are a 2 or a 3.
+  5 = a defining occasion: a birthday party, Christmas Day, a wedding or graduation, a big trip away, a show or ceremony someone in the family took part in.
+  4 = a memorable day out or a special visit, or a real achievement that is clearly shown or spoken about.
+  3 = an ordinary day with real character: something funny, sweet or new.
+  2 = routine: a pleasant but unremarkable outing, meal or bit of play.
+  1 = nothing worth showing: errands, objects, screens, accidental or empty recordings.
+- ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion. Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating."""
+
+YEAR_SYSTEM = """You are planning a family's film of the year, about {minutes:.0f} minutes long.
+{brief}
+Below is every event of the year, one per line, in date order: id | date | title | category | importance | amount of material | summary.
+
+Reply with:
+- story: two or three sentences describing the arc of this family's year as the film should tell it. Mention only things that appear in the list; do not invent scenes.
+- headline: the ids of the {n_head} or so events that define this year. They get the most screen time. Prefer real occasions (birthdays, Christmas, holidays away, performances, ceremonies, achievements) and spread them across the year rather than choosing several from the same week.
+- supporting: the ids of up to {n_support} more events that give the year its character and should each get a short sequence. Make sure every month with material has at least one headline or supporting event.
+- leave_out: the ids of events that should not appear at all: errands, screens, objects, dull or accidental recordings.
+Every other event appears only briefly, if at all. An id must not be in more than one list."""
+@dataclass
+class Dossier:
+    event_id: int
+    text: str
+    moments: dict[str, edit.Candidate] = field(default_factory=dict)
+    line: str = ""  # material summary for the year pass
+
+    def digest(self, salt: str) -> str:
+        return hashlib.sha1((salt + self.text).encode()).hexdigest()
+
+
+def _clock(t: float) -> str:
+    return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+def _brief(settings: dict, con: sqlite3.Connection | None = None) -> str:
+    """What the family told us: who they are, the mood they want, and who matters most."""
+    lines = []
+    brief = (settings.get("brief") or "").strip()
+    if brief:
+        lines.append(f"About the family, in their own words: {brief}")
+    mood = (settings.get("mood") or "").strip()
+    if mood:
+        lines.append(f"The mood they want for the film: {mood}. Let it guide which moments you favour.")
+    if con is not None:
+        cast: dict[str, list[str]] = {}
+        for r in con.execute("SELECT DISTINCT name, tier FROM people WHERE name IS NOT NULL AND tier IS NOT NULL AND NOT hidden ORDER BY name"):
+            cast.setdefault(r["tier"], []).append(r["name"])
+        labels = {"star": "Stars (the film is about them)", "costar": "Co-stars", "character": "Supporting characters", "extra": "Extras (do not seek out)"}
+        parts = [f"{labels[t]}: {', '.join(cast[t])}" for t in labels if t in cast]
+        if parts:
+            lines.append("The cast, most important first. " + ". ".join(parts) + ". Moments with the stars and co-stars matter more than moments with only others.")
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def dossiers(con: sqlite3.Connection, root: Path, cands: list[edit.Candidate] | None = None) -> list[Dossier]:
+    """Everything the director is shown about each event, as text."""
+    cands = cands if cands is not None else edit.candidates(con, root)
+    described = understand.for_media(con)
+    speech: dict[int, list] = {}
+    for s in con.execute("SELECT media_id, t0, t1, text, speaker FROM speech ORDER BY media_id, t0"):
+        speech.setdefault(s["media_id"], []).append(s)
+    media = {r["id"]: r for r in con.execute("SELECT id, kind, path, captured_at, duration, origin FROM media")}
+    people: dict[int, set] = {}
+    for r in con.execute("SELECT DISTINCT f.media_id, p.name FROM faces f JOIN people p ON p.id = f.person_id WHERE p.name IS NOT NULL AND NOT p.hidden"):
+        people.setdefault(r["media_id"], set()).add(r["name"])
+
+    by_event: dict[int, list[edit.Candidate]] = {}
+    for c in cands:
+        if c.event_id is not None and not described.get(c.media_id, {}).get("junk"):
+            by_event.setdefault(c.event_id, []).append(c)
+
+    out = []
+    for e in con.execute("SELECT * FROM events ORDER BY t0"):
+        group = by_event.get(e["id"], [])
+        videos = [c for c in group if c.role != "photo"]
+        photos = [c for c in group if c.role == "photo"]
+        if not videos and len(photos) < 3:
+            continue  # a stray photo or two: not worth a question
+        keep = sorted(videos, key=lambda c: -c.score)[:26] + sorted(photos, key=lambda c: -c.score)[:8]
+        keep.sort(key=lambda c: (c.when, c.media_id, c.src_in))
+        d = Dossier(e["id"], "")
+        t0, t1 = datetime.fromisoformat(e["t0"]), datetime.fromisoformat(e["t1"])
+        lines = [f"EVENT on {t0:%A %d %B %Y}, {t0:%H:%M} to {t1:%H:%M}: {e['n_videos']} videos ({_clock(e['video_seconds'] or 0)} in total), {e['n_photos']} photos."]
+        last = None
+        for i, c in enumerate(keep, start=1):
+            mid = f"m{i}"
+            d.moments[mid] = c
+            m, info = media[c.media_id], described.get(c.media_id)
+            if c.media_id != last:
+                last = c.media_id
+                when = datetime.fromisoformat(m["captured_at"])
+                who = f" With: {', '.join(sorted(people[c.media_id]))}." if people.get(c.media_id) else ""
+                about = f"{info['summary']} (interest {info['interest']}/5)" if info else "not described yet"
+                if m["kind"] == "video":
+                    lines.append(f"\nVIDEO at {when:%H:%M}, {m['duration']:.0f}s: {about}{who}")
+                else:
+                    lines.append(f"\nPHOTO at {when:%H:%M}: {about}{who}")
+            if c.role == "talk":
+                said = [s for s in speech.get(c.media_id, []) if s["t1"] > c.src_in and s["t0"] < c.src_out]
+                words = " ".join(f"{s['speaker']}: {s['text']}" if s["speaker"] else s["text"] for s in said)[:220]
+                lines.append(f"  {mid} speech {_clock(c.src_in)}-{_clock(c.src_out)}: \"{words}\"")
+            elif c.role == "broll":
+                part = next((p for p in (info or {}).get("parts", []) if p["t0"] <= c.src_in < max(p["t1"], p["t0"] + 1)), None)
+                doing = f": {part['activity']}" if part and part.get("activity") and len((info or {}).get("parts", [])) > 1 else ""
+                lines.append(f"  {mid} steady shot {_clock(c.src_in)}-{_clock(c.src_out)}{doing}")
+            else:
+                lines.append(f"  {mid} the photo")
+        lines.append(f"\nRate every one of these moments: {', '.join(d.moments)}.")
+        d.text = "\n".join(lines)
+        d.line = f"{e['n_videos']} videos {_clock(e['video_seconds'] or 0)}, {e['n_photos']} photos"
+        out.append(d)
+    return out
+
+
+def _ask(ep: llm.Endpoint, system: str, text: str, schema: dict, **kw) -> dict:
+    """Ask once, and once more if the reply was unusable: local models occasionally
+    return malformed or truncated JSON, and a second attempt nearly always works."""
+    try:
+        return llm.chat(ep, system, text, schema=schema, **kw)
+    except llm.LLMError:
+        return llm.chat(ep, system, text, schema=schema, **kw)
+
+
+def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callable[[float, str], None] | None = None) -> dict:
+    """Run both passes and store the result. Events already read with the same content are not asked about again."""
+    ep = llm.endpoint(settings, "planner")
+    brief = _brief(settings, con)
+    todo = dossiers(con, root)
+    known = {r["event_id"]: r["digest"] for r in con.execute("SELECT event_id, digest FROM events_ai")}
+    live = {d.event_id for d in todo}
+    con.executemany("DELETE FROM events_ai WHERE event_id = ?", [(e,) for e in known if e not in live])
+    salt = ep.model + brief
+    fresh = [d for d in todo if known.get(d.event_id) != d.digest(salt)]
+    failed = 0
+
+    def read(d: Dossier):
+        try:
+            return d, _ask(ep, EVENT_SYSTEM.format(brief=brief), d.text, EVENT_SCHEMA, max_tokens=900, num_ctx=8192)
+        except Exception as exc:  # one bad answer must not stop the rest
+            return d, exc
+
+    with ThreadPoolExecutor(max_workers=int(settings.get("describe_parallel", 2))) as pool:
+        for i, (d, reply) in enumerate(pool.map(read, fresh), start=1):
+            if progress:
+                progress(0.9 * i / max(1, len(fresh)), f"Reading event {i} of {len(fresh)}")
+            if isinstance(reply, Exception):
+                failed += 1
+                continue
+            data = {k: reply.get(k) for k in ("title", "summary", "category", "importance")}
+            data["importance"] = int(min(5, max(1, data["importance"] or 3)))
+            con.execute("INSERT OR REPLACE INTO events_ai (event_id, digest, data, weight) VALUES (?, ?, ?, NULL)",
+                        (d.event_id, d.digest(salt), json.dumps(data)))
+            for c in d.moments.values():
+                con.execute("DELETE FROM moments_ai WHERE media_id = ? AND role = ? AND src_in = ?", (c.media_id, c.role, round(c.src_in, 1)))
+            for r in reply.get("ratings") or []:
+                c = d.moments.get(str(r.get("id", "")).strip())
+                if c is not None:
+                    con.execute("INSERT OR REPLACE INTO moments_ai (media_id, role, src_in, rating) VALUES (?, ?, ?, ?)",
+                                (c.media_id, c.role, round(c.src_in, 1), int(min(5, max(1, r.get("rating", 3))))))
+            con.commit()
+
+    # The whole year at once: one line per event.
+    rows = con.execute("SELECT a.event_id, a.data, e.t0 FROM events_ai a JOIN events e ON e.id = a.event_id ORDER BY e.t0").fetchall()
+    material = {d.event_id: d.line for d in todo}
+    lines = []
+    for r in rows:
+        data = json.loads(r["data"])
+        lines.append(f"{r['event_id']} | {datetime.fromisoformat(r['t0']):%d %b} | {data['title']} | {data['category']} | importance {data['importance']} | "
+                     f"{material.get(r['event_id'], '')} | {data['summary']}")
+    story, weights, problem = "", {}, ""
+    if lines:
+        if progress:
+            progress(0.92, "Weighing up the whole year")
+        try:
+            n_head = max(3, min(12, round(len(lines) * 0.06)))
+            n_support = max(5, min(30, round(len(lines) * 0.15)))
+            reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head, n_support=n_support),
+                         "\n".join(lines), YEAR_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)))
+            story = reply.get("story") or ""
+            known_ids = {r["event_id"] for r in rows}
+            # Later lists never override earlier ones: an event named as a headline stays one.
+            for ids, weight in ((reply.get("leave_out"), LEFT_OUT), (reply.get("supporting"), SUPPORTING), (reply.get("headline"), HEADLINE)):
+                for event_id in ids or []:
+                    if event_id in known_ids:
+                        weights[int(event_id)] = weight
+        except Exception as exc:
+            failed += 1
+            problem = f"The year could not be weighed up ({type(exc).__name__}: {exc}); each event's own importance was used instead."
+    ranked = bool(weights)
+    for r in rows:
+        importance = json.loads(r["data"])["importance"]
+        # Events in none of the lists appear briefly; with no lists at all, importance alone decides.
+        fallback = {5: 2.5, 4: 2.0, 3: 1.2, 2: 0.6, 1: 0.2}[importance] if ranked else {5: 7.0, 4: 3.5, 3: 1.5, 2: 0.6, 1: 0.2}[importance]
+        con.execute("UPDATE events_ai SET weight = ? WHERE event_id = ?", (weights.get(r["event_id"], fallback), r["event_id"]))
+    con.commit()
+    if progress:
+        progress(1.0, "Done")
+    return {"events": len(rows), "read": len(fresh) - failed, "failed": failed, "story": story, "model": ep.model, "problem": problem}
+
+
+def guidance(con: sqlite3.Connection) -> dict | None:
+    """What the planner should take from the models, or None if they have not been run."""
+    described = understand.for_media(con)
+    ratings = {(r["media_id"], r["role"], r["src_in"]): r["rating"] for r in con.execute("SELECT * FROM moments_ai")}
+    weights = {r["event_id"]: r["weight"] for r in con.execute("SELECT event_id, weight FROM events_ai WHERE weight IS NOT NULL")}
+    if not described and not ratings:
+        return None
+    return {"described": described, "ratings": ratings, "weights": weights}
+
+
+def apply(cands: list[edit.Candidate], g: dict) -> list[edit.Candidate]:
+    """Rescore candidates: the director's rating counts for most, then the vision model's
+    interest in the clip, with the measured quality as the tie-breaker. Anything that is
+    not this family's own footage (a meme, a forward, a screenshot) is dropped, unless
+    you pinned it yourself."""
+    out = []
+    for c in cands:
+        info = g["described"].get(c.media_id)
+        if not c.locked:
+            if info and info["junk"]:
+                continue
+            rating = g["ratings"].get((c.media_id, c.role, round(c.src_in, 1)))
+            if rating:
+                c.score = 0.35 * c.score + 0.65 * rating / 5
+            elif info:
+                c.score = 0.6 * c.score + 0.4 * info["interest"] / 5
+        out.append(c)
+    return out

@@ -1,0 +1,480 @@
+"""The edit: which moments make the film, in what order, and for how long.
+
+Two steps. `candidates` proposes moments worth using: stretches of speech cut on
+sentence boundaries, steady well-lit stretches of video, and photos. `plan` then
+shares the film's running time out across the year's events and fills each share
+with the best candidates, mixing speech, video over music, and photos.
+
+Scores only use what analysis measured (sharpness, steadiness, who is in shot,
+how clearly someone speaks). Nothing here understands what is happening in a clip."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import db, people
+
+PAD_IN, PAD_OUT = 0.25, 0.4  # breathing room around speech, seconds
+TALK_GAP = 0.8  # pauses shorter than this stay inside one spoken moment
+TALK_MAX = 12.0
+BROLL_LEN = 4.0
+EDGE = 0.5  # skip the wobble at the very start and end of a recording
+
+
+@dataclass
+class Candidate:
+    media_id: int
+    role: str  # 'talk' | 'broll' | 'photo'
+    src_in: float
+    src_out: float
+    score: float
+    when: str
+    event_id: int | None
+    locked: bool = False  # you pinned it or set its trim: it must be used
+    manual: bool = False  # you adjusted this item in the edit; keep it exactly
+    text: str = ""  # for speech: the words said, used to avoid showing the same line twice
+    anchor: str | None = None  # 'start' or 'end': opens or closes the film whatever its date
+
+    @property
+    def seconds(self) -> float:
+        return self.src_out - self.src_in
+
+
+# ---------------------------------------------------------------- candidates
+
+def _spans_overlap(a0: float, a1: float, spans: list[tuple[float, float]]) -> float:
+    return sum(max(0.0, min(a1, b1) - max(a0, b0)) for b0, b1 in spans)
+
+
+def talk_groups(segments: list[sqlite3.Row], duration: float) -> list[tuple[float, float, float, int]]:
+    """Spoken moments as (start, end, confidence, word count), padded and never cutting a word."""
+    spoken = []
+    for s in segments:
+        if (s["no_speech_prob"] or 0) > 0.6 or (s["avg_logprob"] or 0) < -1.0:
+            continue  # probably not speech at all
+        words = json.loads(s["words"] or "[]")
+        if words:
+            spoken.append((words[0][0], words[-1][1], [w[3] for w in words]))
+        else:
+            spoken.append((s["t0"], s["t1"], [0.5]))
+    groups: list[list] = []
+    for start, end, probs in sorted(spoken):
+        if groups and start - groups[-1][1] < TALK_GAP and end - groups[-1][0] <= TALK_MAX:
+            groups[-1][1] = max(groups[-1][1], end)
+            groups[-1][2].extend(probs)
+        else:
+            groups.append([start, end, list(probs)])
+    out = []
+    for start, end, probs in groups:
+        t0, t1 = max(0.0, start - PAD_IN), min(duration, end + PAD_OUT)
+        if t1 - t0 >= 1.2:
+            out.append((t0, t1, float(np.mean(probs)), len(probs)))
+    return out
+
+
+def broll_windows(sig, duration: float, cuts: list[float], speech: list[tuple[float, float]]) -> list[dict]:
+    """Steady, sharp stretches of a recording, scored but not yet chosen between."""
+    t = sig["t"]
+    if len(t) < 4 or duration < 2.0:
+        return []
+    rate = 1.0 / max(1e-3, float(np.median(np.diff(t))))
+    shift = sig["shift"]
+    speed = np.hypot(shift[:, 0], shift[:, 1]) * rate  # frame-widths per second
+    jitter = np.zeros(len(t))
+    jitter[1:] = np.hypot(*np.diff(shift, axis=0).T) * rate
+    usable = duration - 2 * EDGE
+    if usable < 1.5:
+        return []
+    length = min(BROLL_LEN, usable)
+    starts = np.arange(EDGE, duration - EDGE - length + 1e-6, 1.0) if usable > length else [EDGE]
+    out = []
+    for s in starts:
+        e = s + length
+        mask = (t >= s) & (t < e)
+        if mask.sum() < 3 or any(s < c < e for c in cuts):
+            continue
+        brightness = float(sig["brightness"][mask].mean())
+        steady = 1.0 / (1.0 + float(jitter[mask].mean()) / 0.05)
+        calm = 1.0 / (1.0 + float(np.median(speed[mask])) / 0.4)
+        out.append({
+            "t0": float(s), "t1": float(e), "sharpness": float(np.median(sig["sharpness"][mask])),
+            "steady": steady * calm, "light": 1.0 if 40 < brightness < 220 else 0.5,
+            "talk": _spans_overlap(s, e, speech),
+        })
+    return out
+
+
+def _who(faces: list[tuple[float, float]], t0: float, t1: float) -> float:
+    """How much the people in shot matter, 0 to 1."""
+    seen = [w for t, w in faces if t0 - 1.0 <= t <= t1 + 1.0]
+    if not seen:
+        return 0.15
+    return min(1.0, max(seen) + (0.1 if sum(w >= 0.85 for w in seen) >= 2 else 0.0))  # two leads together is better still
+
+
+def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
+    media = con.execute(
+        f"""SELECT m.*, v.sharpness, v.cuts, v.signals FROM media m JOIN visual v ON v.media_id = m.id
+            WHERE {db.ACTIVE} AND (m.choice IS NULL OR m.choice != 'exclude') ORDER BY m.captured_at, m.id"""
+    ).fetchall()
+    speech: dict[int, list] = {}
+    for s in con.execute("SELECT * FROM speech ORDER BY media_id, t0"):
+        speech.setdefault(s["media_id"], []).append(s)
+    faces: dict[int, list[tuple[float, float]]] = {}
+    for f in con.execute(
+        "SELECT f.media_id, f.t, f.embedding IS NOT NULL AS known, p.tier, p.name, p.hidden "
+        "FROM faces f LEFT JOIN people p ON p.id = f.person_id"
+    ):
+        faces.setdefault(f["media_id"], []).append((f["t"], people.weight(f["tier"], f["name"], f["hidden"], bool(f["known"]))))
+    rejects: dict[int, list[tuple[float, float]]] = {}
+    for r in con.execute("SELECT media_id, src_in, src_out FROM edit_rejects"):
+        rejects.setdefault(r["media_id"], []).append((r["src_in"], r["src_out"]))
+
+    def rank_of(values: list[float]):
+        ordered = np.sort(np.array(values or [0.0]))
+        return lambda x: float(np.searchsorted(ordered, x or 0.0)) / max(1, len(ordered))
+
+    video_rank = rank_of([m["sharpness"] for m in media if m["kind"] == "video"])
+    photo_rank = rank_of([m["sharpness"] for m in media if m["kind"] == "photo"])
+
+    out: list[Candidate] = []
+    for m in media:
+        mid, when, event = m["id"], m["captured_at"], m["event_id"]
+        seen = faces.get(mid, [])
+        pinned = m["choice"] == "pin"
+        rejected = rejects.get(mid, [])
+
+        if m["kind"] == "photo":
+            if "screenshot" in Path(m["path"]).name.lower() or rejected:
+                continue
+            megapixels = (m["width"] or 0) * (m["height"] or 0) / 1e6
+            score = 0.35 * photo_rank(m["sharpness"]) + 0.5 * _who(seen, 0, 0) + (0.15 if megapixels >= 6 else 0.0)
+            if m["origin"] == "whatsapp":
+                score *= 0.85  # as for video: your own photos first
+            out.append(Candidate(mid, "photo", 0.0, 0.0, score + (2.0 if pinned else 0.0), when, event, locked=pinned))
+            continue
+
+        duration = m["duration"] or 0.0
+        if duration < 1.5:
+            continue
+        said = speech.get(mid, [])
+        spoken_spans = [(s["t0"], s["t1"]) for s in said]
+        sharp = video_rank(m["sharpness"])
+
+        if m["trim_in"] is not None or m["trim_out"] is not None:
+            # You marked the part to use: that is the candidate, exactly.
+            t0, t1 = m["trim_in"] or 0.0, m["trim_out"] if m["trim_out"] is not None else duration
+            role = "talk" if _spans_overlap(t0, t1, spoken_spans) > 0.4 * (t1 - t0) else "broll"
+            out.append(Candidate(mid, role, t0, min(t1, duration), 3.0, when, event, locked=True))
+            continue
+
+        found: list[Candidate] = []
+        for t0, t1, confidence, words in talk_groups(said, duration):
+            fit = 1.0 if 2.5 <= t1 - t0 <= 9.0 else 0.8
+            score = (0.45 * confidence * min(1.0, words / 4) + 0.35 * _who(seen, t0, t1) + 0.2 * sharp) * fit
+            words = " ".join(s["text"].strip() for s in said if s["t1"] > t0 and s["t0"] < t1)
+            found.append(Candidate(mid, "talk", t0, t1, score, when, event, text=words))
+
+        if m["signals"] and (root / m["signals"]).exists():
+            sig = np.load(root / m["signals"])
+            windows = broll_windows(sig, duration, json.loads(m["cuts"] or "[]"), spoken_spans)
+            scored = []
+            for w in windows:
+                score = (0.3 * video_rank(w["sharpness"]) + 0.25 * w["steady"] + 0.45 * _who(seen, w["t0"], w["t1"])) * w["light"]
+                if w["talk"] > 0.5:
+                    score *= 0.7  # the sound is turned down here, and silent talking looks odd
+                scored.append((score, w))
+            taken: list[tuple[float, float]] = []
+            for score, w in sorted(scored, key=lambda sw: -sw[0]):
+                if _spans_overlap(w["t0"], w["t1"], taken) > 0:
+                    continue
+                taken.append((w["t0"], w["t1"]))
+                found.append(Candidate(mid, "broll", w["t0"], w["t1"], score, when, event))
+
+        # Prefer your own footage: clips that arrived through a messaging app are small,
+        # heavily compressed, and sometimes forwards rather than family moments.
+        handicap = (0.85 if m["origin"] == "whatsapp" else 1.0) * (0.85 if min(m["width"] or 0, m["height"] or 0) < 700 else 1.0)
+        for c in found:
+            c.score *= handicap
+        found = [c for c in found if _spans_overlap(c.src_in, c.src_out, rejected) < 0.5 * c.seconds]
+        # A long recording should not flood the pool: keep its best few moments.
+        keep = 4 + int(min(duration, 600) // 60)
+        found = sorted(found, key=lambda c: -c.score)[:keep]
+        if pinned and found:
+            best = max(found, key=lambda c: c.score)
+            best.locked, best.score = True, best.score + 2.0
+        out.extend(found)
+    return out
+
+
+# ---------------------------------------------------------------- planning
+
+def cards_seconds(settings: dict) -> float:
+    """Running time taken by the title cards that are switched on."""
+    return ((float(settings["start_card_seconds"]) if settings.get("start_card") else 0.0)
+            + (float(settings["end_card_seconds"]) if settings.get("end_card") else 0.0))
+
+
+def _budgets(weights: dict, total: float, max_share: float, floor: float) -> dict:
+    """Share `total` seconds out in proportion to weight, capping any one event and
+    dropping events whose share would be too short to show anything."""
+    live = dict(weights)
+    for _ in range(20):
+        if not live:
+            return {}
+        scale = total / sum(live.values())
+        shares = {k: w * scale for k, w in live.items()}
+        small = [k for k, s in shares.items() if s < floor]
+        if small and len(small) < len(live):
+            # Drop the weakest half of the too-small events and try again.
+            for k in sorted(small, key=lambda k: live[k])[: max(1, len(small) // 2)]:
+                del live[k]
+            continue
+        break
+    cap = max_share * total
+    for _ in range(5):
+        over = {k: s for k, s in shares.items() if s > cap}
+        if not over:
+            break
+        spare = sum(s - cap for s in over.values())
+        under = {k: s for k, s in shares.items() if s < cap}
+        for k in over:
+            shares[k] = cap
+        if not under:
+            break
+        grow = spare / sum(under.values())
+        for k in under:
+            shares[k] *= 1 + grow
+    return shares
+
+
+def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = None,
+         event_weights: dict | None = None) -> list[Candidate]:
+    """Choose and order the moments that make the film.
+
+    The year's events each get a share of the running time. Speech and photos are then
+    chosen across the whole year, best first, up to their share of the film, so the mix
+    comes out right overall rather than event by event. Video over music fills what is
+    left of each event's share."""
+    photo_len = float(settings["photo_seconds"])
+    target = float(settings["target_minutes"]) * 60 - cards_seconds(settings)
+    for c in cands:
+        if c.role == "photo":
+            c.src_out = photo_len
+    chosen: list[Candidate] = list(keep or [])
+
+    def clashes(c: Candidate) -> bool:
+        same = [p for p in chosen if p.media_id == c.media_id]
+        if c.role == "photo":
+            return bool(same)
+        if len(c.text) > 12 and any(p.text == c.text for p in chosen):
+            return True  # the same words from another copy of the clip
+        return len(same) >= 3 or any(min(c.src_out, p.src_out) - max(c.src_in, p.src_in) > -2.0 for p in same)
+
+    for c in sorted((c for c in cands if c.locked), key=lambda c: -c.score):
+        if not clashes(c):
+            chosen.append(c)
+    pool = [c for c in cands if not c.locked and not clashes(c)]
+
+    by_event: dict = {}
+    for c in pool:
+        by_event.setdefault(c.event_id, []).append(c)
+    for group in by_event.values():
+        group.sort(key=lambda c: -c.score)
+    if event_weights:
+        # The director decided each event's share. Events it never saw are minor ones; an
+        # event with very little material cannot fill a big share, so it is scaled down.
+        weights = {e: max(0.02, (event_weights.get(e, 0.4) / 10) ** 1.5) * min(1.0, len(group) / 3) ** 0.5
+                   for e, group in by_event.items() if event_weights.get(e, 0.4) > 0}
+        by_event = {e: group for e, group in by_event.items() if e in weights}
+        pool = [c for c in pool if c.event_id in weights]
+    else:
+        weights = {e: sum(c.score for c in group[:12]) ** 0.8 for e, group in by_event.items()}
+    spent: dict = {}  # seconds used per event
+    role_spent = {"talk": 0.0, "photo": 0.0, "broll": 0.0}
+    for c in chosen:
+        role_spent[c.role] += c.seconds
+
+    def add(c: Candidate) -> None:
+        chosen.append(c)
+        spent[c.event_id] = spent.get(c.event_id, 0.0) + c.seconds
+        role_spent[c.role] += c.seconds
+
+    def shorten(c: Candidate, seconds: float) -> None:
+        mid = (c.src_in + c.src_out) / 2  # keep the middle of the steady stretch
+        c.src_in, c.src_out = mid - seconds / 2, mid + seconds / 2
+
+    def fill(event, room: float) -> float:
+        """Use up an event's remaining time with video over music, best first.
+        Returns the time it could not use, which the caller passes on to the next event."""
+        for c in by_event[event]:
+            if room < 2.0:
+                break
+            if c.role != "broll" or c in chosen or clashes(c):
+                continue
+            want = min(c.seconds, 2.6 + 1.6 * min(1.0, c.score))  # stronger shots are held longer
+            length = min(room, c.seconds) if room - want < 2.0 else want
+            shorten(c, length)
+            add(c)
+            room -= length
+        return room
+
+    first_seen = {e: min(c.when for c in group) for e, group in by_event.items()}
+
+    budgets = _budgets(weights, target - sum(role_spent.values()), float(settings["max_event_share"]), 2.0)
+    role_target = {"talk": float(settings["speech_share"]) * target, "photo": float(settings["photo_share"]) * target}
+    for role, event_cap in (("talk", 0.6), ("photo", 0.4)):
+        in_event: dict = {}
+        for c in sorted((c for c in pool if c.role == role), key=lambda c: -c.score):
+            if role_spent[role] >= role_target[role]:
+                break
+            budget = budgets.get(c.event_id, 0.0)
+            # One event must not be all talk or all photos, nor run far past its share.
+            if (budget <= 0 or clashes(c) or spent.get(c.event_id, 0.0) + c.seconds > budget * 1.25 + 1.0
+                    or in_event.get(c.event_id, 0.0) + c.seconds > max(event_cap * budget, c.seconds)):
+                continue
+            add(c)
+            in_event[c.event_id] = in_event.get(c.event_id, 0.0) + c.seconds
+    carry = 0.0  # seconds one event could not use (or overran) roll on to the next
+    for event in sorted(budgets, key=first_seen.get):
+        carry = max(-4.0, min(8.0, fill(event, budgets[event] - spent.get(event, 0.0) + carry)))
+
+    for _ in range(3):  # hand unused time to events that still have something to show
+        remaining = target - sum(role_spent.values())
+        left = {e: w for e, w in weights.items() if any(c.role == "broll" and c not in chosen and not clashes(c) for c in by_event[e])}
+        if remaining < 2.0 or not left:
+            break
+        extras = _budgets(left, remaining, float(settings["max_event_share"]), 2.0)
+        carry = 0.0
+        for event in sorted(extras, key=first_seen.get):
+            carry = max(0.0, min(8.0, fill(event, extras[event] + carry)))
+
+    # A small library can run out of video before the film is full. Rather than come up
+    # short, use the best of whatever is left, whatever kind it is.
+    remaining = target - sum(role_spent.values())
+    for c in sorted((c for c in pool if c not in chosen), key=lambda c: -c.score):
+        if remaining < 2.0:
+            break
+        if clashes(c):
+            continue
+        if c.role == "broll":
+            shorten(c, min(c.seconds, remaining))
+        elif c.seconds > remaining + 1.0:
+            continue
+        add(c)
+        remaining -= c.seconds
+
+    chosen.sort(key=order_key)
+    return chosen
+
+
+def order_key(c) -> tuple:
+    """Film order: the shot you chose to open with, then everything by date, then the one you chose to close with."""
+    anchor = c.anchor if isinstance(c, Candidate) else c["anchor"]
+    when = c.when if isinstance(c, Candidate) else c["captured_at"]
+    media_id, src_in = (c.media_id, c.src_in) if isinstance(c, Candidate) else (c["media_id"], c["src_in"])
+    return ({"start": 0, "end": 2}.get(anchor, 1), when, media_id, src_in)
+
+
+# ---------------------------------------------------------------- storage
+
+def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
+    con.execute("DELETE FROM edit_items")
+    con.executemany(
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor) for i, c in enumerate(items)],
+    )
+    con.commit()
+
+
+def load(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    """The current edit, in order, joined with what is needed to show or render it."""
+    return con.execute(
+        """SELECT e.*, m.path, m.kind, m.captured_at, m.duration AS media_duration, m.width, m.height, m.fps,
+                  m.rotation, m.has_audio
+           FROM edit_items e JOIN media m ON m.id = e.media_id ORDER BY e.pos"""
+    ).fetchall()
+
+
+def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate]:
+    """Plan the film afresh, keeping every item you adjusted by hand."""
+    kept = [
+        Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
+                  locked=True, manual=True, anchor=r["anchor"])
+        for r in load(con) if r["manual"]
+    ]
+    from . import director  # here, not at the top: the director builds on this module
+
+    cands = candidates(con, root)
+    g = director.guidance(con)
+    if g:
+        cands = director.apply(cands, g)
+    items = plan(cands, settings, keep=kept, event_weights=g["weights"] if g and g["weights"] else None)
+    save(con, items)
+    return items
+
+
+def stats(rows: list) -> dict:
+    seconds = {"talk": 0.0, "broll": 0.0, "photo": 0.0}
+    for r in rows:
+        seconds[r["role"]] += r["src_out"] - r["src_in"]
+    total = sum(seconds.values())
+    return {"items": len(rows), "seconds": total, "talk": seconds["talk"], "broll": seconds["broll"], "photo": seconds["photo"]}
+
+
+def reorder(con: sqlite3.Connection) -> None:
+    """Renumber the film after an item was added, or was made the opening or closing shot."""
+    rows = sorted(load(con), key=order_key)
+    con.executemany("UPDATE edit_items SET pos = ? WHERE id = ?", [(i, r["id"]) for i, r in enumerate(rows)])
+    con.commit()
+
+
+def set_lock(con: sqlite3.Connection, item_id: int, locked: bool | None = None, anchor: str | None = "keep") -> None:
+    """Lock or unlock a shot, or make it the film's opening ('start') or closing ('end') shot.
+    Only one shot can hold each of those places; taking a place locks the shot."""
+    if anchor != "keep":
+        if anchor in ("start", "end"):
+            con.execute("UPDATE edit_items SET anchor = NULL WHERE anchor = ?", (anchor,))
+            con.execute("UPDATE edit_items SET anchor = ?, manual = 1 WHERE id = ?", (anchor, item_id))
+        else:
+            con.execute("UPDATE edit_items SET anchor = NULL WHERE id = ?", (item_id,))
+    if locked is not None:
+        con.execute("UPDATE edit_items SET manual = ? WHERE id = ?", (int(locked), item_id))
+        if not locked:
+            con.execute("UPDATE edit_items SET anchor = NULL WHERE id = ?", (item_id,))
+    reorder(con)
+
+
+def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | None:
+    """Put a file into the film now, locked. A photo goes in whole; a video contributes the part
+    you marked, or a few seconds around the moment the vision model found best. Returns the new item's id."""
+    m = con.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if m is None:
+        return None
+    if m["kind"] == "photo":
+        role, t0, t1 = "photo", 0.0, float(settings["photo_seconds"])
+    else:
+        duration = m["duration"] or 0.0
+        if m["trim_in"] is not None or m["trim_out"] is not None:
+            t0, t1 = m["trim_in"] or 0.0, m["trim_out"] if m["trim_out"] is not None else duration
+        else:
+            best = None
+            for r in con.execute("SELECT t0, data FROM described WHERE media_id = ? ORDER BY t0", (media_id,)):
+                data = json.loads(r["data"])
+                if best is None or data.get("interest", 0) > best[1]:
+                    best = (float(data.get("best_moment") or 0.0) , data.get("interest", 0))
+            centre = best[0] if best and 0 < best[0] < duration else duration / 2
+            t0 = max(0.0, min(centre - BROLL_LEN / 2, duration - BROLL_LEN))
+            t1 = min(duration, t0 + BROLL_LEN)
+        said = con.execute("SELECT COALESCE(SUM(MIN(t1, ?) - MAX(t0, ?)), 0) FROM speech WHERE media_id = ? AND t1 > ? AND t0 < ?",
+                           (t1, t0, media_id, t0, t1)).fetchone()[0]
+        role = "talk" if said > 0.4 * (t1 - t0) else "broll"
+    cur = con.execute("INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                      (10 ** 6, media_id, role, t0, t1, m["event_id"], 3.0))
+    con.execute("UPDATE media SET choice = 'pin' WHERE id = ?", (media_id,))
+    reorder(con)
+    return cur.lastrowid

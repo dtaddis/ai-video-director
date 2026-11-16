@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+
+# Project data: never commit anyone's media, thumbnails, transcripts or face data
+projects/
+*.avdp
+*.db
+*.db-wal
+*.db-shm
+
+# Local tooling
+.claude/

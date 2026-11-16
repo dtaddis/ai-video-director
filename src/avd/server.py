@@ -1,0 +1,912 @@
+"""The local app: a small web server that only answers on this computer.
+It serves the browser UI and an API over the project's library."""
+from __future__ import annotations
+
+import json
+import mimetypes
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import archive, db, edit, highlights, pipeline, render
+from . import events as events_mod
+from . import ingest as ingest_mod
+from . import people as people_mod
+from .media import AUDIO_EXT
+from .project import CONFIG_NAME, Project, slugify
+from .runlock import is_running
+
+STATIC = Path(__file__).parent / "static"
+BROWSER_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+
+class NewProject(BaseModel):
+    name: str
+
+
+class OpenProject(BaseModel):
+    slug: str
+
+
+class PathChange(BaseModel):
+    add: str | None = None
+    remove: str | None = None
+
+
+class Pick(BaseModel):
+    kind: str  # 'folder' | 'audio'
+
+
+class Choice(BaseModel):
+    ids: list[int]
+    choice: str | None  # 'pin' | 'exclude' | None
+
+
+class Flag(BaseModel):
+    ids: list[int]
+    on: bool
+
+
+class Trim(BaseModel):
+    id: int
+    trim_in: float | None = None
+    trim_out: float | None = None
+
+
+class PersonEdit(BaseModel):
+    name: str | None = None
+    tier: str | None = None  # 'star' | 'costar' | 'character' | 'extra' | None
+    hidden: bool | None = None
+
+
+class MergeRequest(BaseModel):
+    ids: list[int]
+    name: str | None = None
+
+
+class RunAction(BaseModel):
+    action: str  # 'start' | 'stop'
+
+
+class BuildRequest(BaseModel):
+    target_minutes: float | None = None
+
+
+class ItemEdit(BaseModel):
+    id: int
+    src_in: float
+    src_out: float
+
+
+class ItemLock(BaseModel):
+    id: int
+    locked: bool | None = None
+    anchor: str | None = None  # 'start' | 'end' | 'none'; leave out to keep as is
+
+
+class ItemAdd(BaseModel):
+    media_id: int
+
+
+class ProjectFile(BaseModel):
+    path: str | None = None
+    replace: bool = False
+
+
+class ItemRemove(BaseModel):
+    id: int
+    never: bool = False  # also mark the whole file "don't use"
+
+
+class RenderRequest(BaseModel):
+    action: str  # 'start' | 'stop'
+    seconds: float | None = None
+    preview: bool = False  # a small quick file rather than the finished one
+
+
+class VoiceEdit(BaseModel):
+    name: str | None = None
+
+
+class Settings(BaseModel):
+    name: str | None = None  # the project's name
+    brief: str | None = None
+    mood: str | None = None
+    target_minutes: float | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    resolution: str | None = None
+    aspect: str | None = None
+    quality: str | None = None
+    codec: str | None = None
+    start_card: bool | None = None
+    start_text: str | None = None
+    end_card: bool | None = None
+    end_text: str | None = None
+    end_card_photo: bool | None = None
+    end_photo: int | None = None
+    highlights_count: int | None = None
+    highlights_period: str | None = None
+
+
+SETTING_KEYS = tuple(Settings.model_fields)[1:]  # everything but the name, which lives on the project itself
+
+
+class ExportRequest(BaseModel):
+    folder: str | None = None
+
+
+def _folder_label(path: str, roots: list[Path]) -> str:
+    parent = Path(path).parent
+    for root in roots:
+        try:
+            return (Path(root.name) / parent.relative_to(root)).as_posix()
+        except ValueError:
+            continue
+    return parent.as_posix()
+
+
+def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
+    app = FastAPI(title="AI Video Director", docs_url=None, redoc_url=None, openapi_url=None)
+    state: dict = {"project": project, "run": None}
+    if project is not None:
+        db.connect(project.db_path).close()  # create or migrate once
+
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        # Refuse anything not addressed to this machine (guards against DNS rebinding),
+        # and anything a foreign web page could send without permission (plain form posts).
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+        if host not in ("127.0.0.1", "localhost", "testserver"):
+            return JSONResponse({"detail": "This app only answers on localhost."}, status_code=403)
+        if request.method not in ("GET", "HEAD") and not (request.headers.get("content-type") or "").startswith("application/json"):
+            return JSONResponse({"detail": "Requests must be JSON."}, status_code=415)
+        return await call_next(request)
+
+    def proj() -> Project:
+        if state["project"] is None:
+            raise HTTPException(409, "No project is open.")
+        return state["project"]
+
+    def con():
+        return db.connect(proj().db_path, init=False)
+
+    def media_row(c, media_id: int):
+        row = c.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "No such file in the library.")
+        return row
+
+    def running() -> bool:
+        run = state["run"]
+        return (run is not None and run.poll() is None) or is_running(proj().root)
+
+    # ---------------------------------------------------------------- projects
+
+    def projects() -> list[dict]:
+        out = []
+        for cfg in sorted((workspace / "projects").glob(f"*/{CONFIG_NAME}")):
+            try:
+                out.append({"slug": cfg.parent.name, "name": Project.load(cfg.parent).name})
+            except (OSError, ValueError, KeyError):
+                continue
+        return out
+
+    @app.get("/api/state")
+    def get_state():
+        p = state["project"]
+        info = None
+        if p is not None:
+            c = con()
+            info = {"name": p.name, "slug": p.root.name, "root": str(p.root), "sources": p.sources, "music": p.music,
+                    "summary": pipeline.summary(c), "running": running(),
+                    "settings": {k: p.settings[k] for k in SETTING_KEYS},
+                    "defaults": {"start_text": render.card_text(p, "start") if not p.settings["start_text"] else "",
+                                 "end_text": render.card_text(p, "end") if not p.settings["end_text"] else ""},
+                    "options": {"resolutions": list(render.RESOLUTIONS), "aspects": list(render.ASPECTS), "qualities": list(render.QUALITIES),
+                                "codecs": render.available_codecs(), "size": list(render.output_size(p.settings))}}
+            c.close()
+        return {"project": info, "projects": projects()}
+
+    @app.post("/api/projects")
+    def new_project(body: NewProject):
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Give the project a name.")
+        root = workspace / "projects" / slugify(name)
+        if (root / CONFIG_NAME).exists():
+            raise HTTPException(400, "A project with that name already exists.")
+        p = Project(root=root, name=name)
+        p.save()
+        db.connect(p.db_path).close()
+        state["project"] = p
+        return get_state()
+
+    @app.post("/api/open")
+    def open_project(body: OpenProject):
+        root = workspace / "projects" / Path(body.slug).name
+        if not (root / CONFIG_NAME).exists():
+            raise HTTPException(404, "No such project.")
+        state["project"] = Project.load(root)
+        db.connect(state["project"].db_path).close()
+        return get_state()
+
+    @app.post("/api/project/save")
+    def save_project(body: ProjectFile):
+        """Pack the open project into a single .avdp file."""
+        if running():
+            raise HTTPException(409, "Wait for the analysis to finish before saving.")
+        p = proj()
+        dest = archive.save(p, Path(body.path.strip().strip('"')) if body.path else None)
+        return {"path": str(dest), "megabytes": round(dest.stat().st_size / 1e6, 1)}
+
+    @app.post("/api/project/open")
+    def open_project_file(body: ProjectFile):
+        """Unpack an .avdp file and switch to it."""
+        if not body.path:
+            raise HTTPException(400, "Choose a project file.")
+        source = Path(body.path.strip().strip('"'))
+        if not source.is_file():
+            raise HTTPException(400, f"No such file: {source}")
+        try:
+            state["project"] = archive.load(source, workspace, replace=body.replace)
+        except FileExistsError as exc:
+            raise HTTPException(409, str(exc))
+        except (ValueError, OSError, KeyError) as exc:
+            raise HTTPException(400, f"That file could not be opened: {exc}")
+        db.connect(state["project"].db_path).close()
+        return get_state()
+
+    @app.post("/api/sources")
+    def change_sources(body: PathChange):
+        p = proj()
+        if body.add:
+            folder = Path(body.add.strip().strip('"')).resolve()
+            if not folder.is_dir():
+                raise HTTPException(400, f"Not a folder: {folder}")
+            if str(folder) not in p.sources:
+                p.sources.append(str(folder))
+        if body.remove and body.remove in p.sources:
+            p.sources.remove(body.remove)
+        p.save()
+        return get_state()
+
+    @app.post("/api/music")
+    def change_music(body: PathChange):
+        p = proj()
+        if body.add:
+            f = Path(body.add.strip().strip('"')).resolve()
+            if not f.is_file() or f.suffix.lower() not in AUDIO_EXT:
+                raise HTTPException(400, f"Not an audio file: {f}")
+            if str(f) not in p.music:
+                p.music.append(str(f))
+        if body.remove and body.remove in p.music:
+            p.music.remove(body.remove)
+        p.save()
+        return get_state()
+
+    @app.post("/api/pick")
+    def pick(body: Pick):
+        """Show the operating system's own folder or file chooser and return what was picked."""
+        if body.kind == "folder":
+            code = "p = filedialog.askdirectory(title='Choose a folder of photos and videos'); print(p)"
+        elif body.kind == "project":
+            code = "p = filedialog.askopenfilename(title='Open a project file', filetypes=[('AI Video Director project', '*.avdp')]); print(p)"
+        elif body.kind == "audio":
+            code = ("ps = filedialog.askopenfilenames(title='Choose music tracks', filetypes=[('Audio', '*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus *.wma')]);"
+                    " print('\\n'.join(ps))")
+        else:
+            raise HTTPException(400, "Unknown picker.")
+        script = f"import tkinter\nfrom tkinter import filedialog\nr = tkinter.Tk(); r.withdraw(); r.attributes('-topmost', True)\n{code}"
+        try:
+            done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return {"paths": []}
+        if done.returncode != 0:
+            raise HTTPException(500, "The file chooser could not be opened. Paste the path instead.")
+        return {"paths": [line for line in done.stdout.splitlines() if line.strip()]}
+
+    # ---------------------------------------------------------------- running analysis
+
+    @app.post("/api/run")
+    def run(body: RunAction):
+        p = proj()
+        if body.action == "start":
+            if running():
+                raise HTTPException(409, "Analysis is already running.")
+            if not p.sources:
+                raise HTTPException(400, "Add at least one folder first.")
+            log = open(p.root / "run.log", "w", encoding="utf-8")
+            state["run"] = subprocess.Popen(
+                [sys.executable, "-m", "avd", "go", "--no-open", "--project", str(p.root)],
+                stdout=log, stderr=subprocess.STDOUT, cwd=str(workspace),
+            )
+        elif body.action == "stop":
+            if state["run"] is not None and state["run"].poll() is None:
+                state["run"].terminate()
+        else:
+            raise HTTPException(400, "Unknown action.")
+        return progress()
+
+    @app.get("/api/progress")
+    def progress():
+        p = proj()
+        c = con()
+        s = pipeline.summary(c)
+        c.close()
+        tail = ""
+        log = p.root / "run.log"
+        if log.exists():
+            with open(log, "rb") as f:
+                f.seek(max(0, log.stat().st_size - 1500))
+                tail = f.read().decode("utf-8", "replace").replace("\r", "\n")
+        return {"running": running(), "summary": s, "log": tail.splitlines()[-8:]}
+
+    # ---------------------------------------------------------------- library
+
+    @app.get("/api/library")
+    def library():
+        p = proj()
+        c = con()
+        roots = [Path(s) for s in p.sources]
+        thumbs: dict[int, list[str]] = {}
+        for r in c.execute("SELECT media_id, path FROM thumbs ORDER BY media_id, t"):
+            thumbs.setdefault(r["media_id"], []).append(r["path"])
+        speech = dict(c.execute("SELECT media_id, SUM(t1 - t0) FROM speech GROUP BY 1").fetchall())
+        seen: dict[int, list[int]] = {}
+        for r in c.execute("SELECT DISTINCT media_id, person_id FROM faces WHERE person_id IS NOT NULL"):
+            seen.setdefault(r["media_id"], []).append(r["person_id"])
+        folders: dict[str, int] = {}
+        items = []
+        for r in c.execute(
+            f"SELECT m.*, v.sharpness FROM media m LEFT JOIN visual v ON v.media_id = m.id WHERE {db.ACTIVE} ORDER BY m.captured_at, m.id"
+        ):
+            label = _folder_label(r["path"], roots)
+            frames = thumbs.get(r["id"], [])
+            items.append({
+                "id": r["id"], "k": "v" if r["kind"] == "video" else "p", "t": r["captured_at"],
+                "f": folders.setdefault(label, len(folders)), "d": r["duration"], "w": r["width"], "h": r["height"],
+                "c": r["choice"], "cal": r["calendar"], "th": frames[len(frames) // 2] if frames else None, "n": len(frames),
+                "sp": round(speech.get(r["id"], 0) or 0, 1), "pe": seen.get(r["id"], []), "o": r["origin"], "ds": r["date_source"],
+            })
+        c.close()
+        return {"folders": list(folders), "items": items}
+
+    @app.get("/api/media/{media_id}")
+    def media_detail(media_id: int):
+        c = con()
+        r = media_row(c, media_id)
+        v = c.execute("SELECT * FROM visual WHERE media_id = ?", (media_id,)).fetchone()
+        out = {
+            "id": r["id"], "name": Path(r["path"]).name, "path": r["path"], "kind": r["kind"], "captured_at": r["captured_at"],
+            "date_source": r["date_source"], "origin": r["origin"], "camera": r["camera"], "width": r["width"], "height": r["height"],
+            "duration": r["duration"], "size": r["size"], "choice": r["choice"], "trim_in": r["trim_in"], "trim_out": r["trim_out"],
+            "browser_image": Path(r["path"]).suffix.lower() in BROWSER_IMAGES,
+            "thumbs": [{"t": t["t"], "path": t["path"]} for t in c.execute("SELECT t, path FROM thumbs WHERE media_id = ? ORDER BY t", (media_id,))],
+            "speech": [{"t0": s["t0"], "t1": s["t1"], "text": s["text"], "speaker": s["speaker"]}
+                       for s in c.execute("SELECT t0, t1, text, speaker FROM speech WHERE media_id = ? ORDER BY t0", (media_id,))],
+            "described": [json.loads(d["data"]) for d in c.execute("SELECT data FROM described WHERE media_id = ? ORDER BY t0", (media_id,))],
+            "people": [p["person_id"] for p in c.execute("SELECT DISTINCT person_id FROM faces WHERE media_id = ? AND person_id IS NOT NULL", (media_id,))],
+            "sharpness": v["sharpness"] if v else None, "shake": v["shake"] if v else None, "motion": v["motion"] if v else None,
+        }
+        c.close()
+        return out
+
+    @app.get("/api/search")
+    def search(q: str):
+        """Files whose name, folder or spoken words contain the text."""
+        like = f"%{q.strip()}%"
+        c = con()
+        ids = {r[0] for r in c.execute("SELECT id FROM media WHERE path LIKE ?", (like,))}
+        ids |= {r[0] for r in c.execute("SELECT DISTINCT media_id FROM speech WHERE text LIKE ?", (like,))}
+        ids |= {r[0] for r in c.execute("SELECT DISTINCT media_id FROM described WHERE data LIKE ?", (like,))}
+        c.close()
+        return {"ids": sorted(ids)}
+
+    @app.post("/api/choice")
+    def set_choice(body: Choice):
+        if body.choice not in ("pin", "exclude", None):
+            raise HTTPException(400, "Choice must be pin, exclude or nothing.")
+        c = con()
+        c.executemany("UPDATE media SET choice = ? WHERE id = ?", [(body.choice, i) for i in body.ids])
+        c.commit()
+        c.close()
+        return {"updated": len(body.ids)}
+
+    @app.post("/api/trim")
+    def set_trim(body: Trim):
+        """Remember which part of a video you want used. Either end may be left open."""
+        if body.trim_in is not None and body.trim_out is not None and body.trim_out <= body.trim_in:
+            raise HTTPException(400, "The end must come after the start.")
+        c = con()
+        media_row(c, body.id)
+        c.execute("UPDATE media SET trim_in = ?, trim_out = ? WHERE id = ?", (body.trim_in, body.trim_out, body.id))
+        c.commit()
+        c.close()
+        return {"trim_in": body.trim_in, "trim_out": body.trim_out}
+
+    # ---------------------------------------------------------------- media files
+
+    @app.get("/cache/{rel:path}")
+    def cached(rel: str):
+        base = (proj().root / "cache").resolve()
+        target = (base / rel).resolve()
+        if base not in target.parents or not target.is_file():
+            raise HTTPException(404)
+        return FileResponse(target, headers={"Cache-Control": "max-age=3600"})
+
+    @app.get("/api/quickthumb/{media_id}")
+    def quickthumb(media_id: int):
+        """A preview for a file analysis has not reached yet, made on demand and kept."""
+        import cv2
+        import numpy as np
+
+        p = proj()
+        out = p.root / "cache" / "quick" / f"{media_id}.jpg"
+        if not out.exists():
+            c = con()
+            r = media_row(c, media_id)
+            c.close()
+            try:
+                if r["kind"] == "video":
+                    import av
+
+                    from .media import oriented_bgr
+
+                    with av.open(r["path"]) as container:
+                        v = container.streams.video[0]
+                        if r["duration"] and r["duration"] > 2:
+                            container.seek(int(r["duration"] / 3 * 1e6))
+                        img = oriented_bgr(next(container.decode(v)), 480)
+                else:
+                    from PIL import Image, ImageOps
+
+                    from .ingest import _register_heif
+
+                    _register_heif()
+                    with Image.open(r["path"]) as im:
+                        im.draft("RGB", (960, 960))
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        im.thumbnail((480, 480))
+                        img = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+            except Exception:
+                raise HTTPException(404, "No preview available.")
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(buf.tobytes())
+        return FileResponse(out, headers={"Cache-Control": "max-age=3600"})
+
+    @app.get("/file/{media_id}")
+    def original(media_id: int):
+        """The original file, for playback. Only files in the library can be requested, by id."""
+        c = con()
+        r = media_row(c, media_id)
+        c.close()
+        path = Path(r["path"])
+        if not path.is_file():
+            raise HTTPException(404, "The file is no longer on disk.")
+        if r["kind"] == "photo" and path.suffix.lower() not in BROWSER_IMAGES:
+            # Browsers cannot show HEIC or TIFF: convert once and keep the result.
+            from PIL import Image, ImageOps
+
+            from .ingest import _register_heif
+
+            out = proj().root / "cache" / "preview" / f"{media_id}.jpg"
+            if not out.exists():
+                _register_heif()
+                with Image.open(path) as im:
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    im.thumbnail((2560, 2560))
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    im.save(out, quality=90)
+            return FileResponse(out)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
+    # ---------------------------------------------------------------- people
+
+    def people_payload(c) -> dict:
+        """One entry per person: every face group carrying the same name is that one person."""
+        groups: dict[str, list] = {}
+        for r in c.execute("SELECT * FROM people ORDER BY n_media DESC, id"):
+            groups.setdefault(r["name"] or f"#{r['id']}", []).append(r)
+        out = []
+        for members in groups.values():
+            ids = [m["id"] for m in members]
+            marks = ",".join("?" * len(ids))
+            n_media = c.execute(f"SELECT COUNT(DISTINCT media_id) FROM faces WHERE person_id IN ({marks})", ids).fetchone()[0]
+            out.append({
+                "id": ids[0], "ids": ids, "name": members[0]["name"], "tier": people_mod.best_tier(m["tier"] for m in members),
+                "hidden": all(bool(m["hidden"]) for m in members), "n_faces": sum(m["n_faces"] or 0 for m in members),
+                "n_media": n_media or members[0]["n_media"], "exemplar": members[0]["exemplar"],
+                "looks": [m["exemplar"] for m in members[1:4] if m["exemplar"]],
+            })
+        rank = {t: i for i, t in enumerate(people_mod.TIERS)}
+        out.sort(key=lambda x: (rank.get(x["tier"], len(rank)), -x["n_media"]))
+        return {"people": out}
+
+    def same_person(c, person_id: int) -> list[int]:
+        """The face groups that make up the person this group belongs to."""
+        row = c.execute("SELECT name FROM people WHERE id = ?", (person_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "No such person.")
+        if not row["name"]:
+            return [person_id]
+        return [r["id"] for r in c.execute("SELECT id FROM people WHERE name = ?", (row["name"],))]
+
+    def set_people(c, ids: list[int], **fields) -> None:
+        if "tier" in fields:
+            fields["is_main"] = int(fields["tier"] in ("star", "costar"))
+        marks = ",".join("?" * len(ids))
+        for column, value in fields.items():
+            c.execute(f"UPDATE people SET {column} = ? WHERE id IN ({marks})", [value, *ids])
+
+    @app.get("/api/people")
+    def people():
+        c = con()
+        out = people_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/people/merge")
+    def merge_people(body: MergeRequest):
+        """Say that several face groups are one person. They take the name and the highest
+        rank any of them already has; with no name among them they get a placeholder to rename."""
+        c = con()
+        ids = sorted({i for pid in body.ids for i in same_person(c, pid)})
+        if len(ids) < 2:
+            raise HTTPException(400, "Choose at least two to merge.")
+        marks = ",".join("?" * len(ids))
+        rows = c.execute(f"SELECT * FROM people WHERE id IN ({marks}) ORDER BY n_media DESC", ids).fetchall()
+        name = (body.name or "").strip() or next((r["name"] for r in rows if r["name"]), None) or f"Person {ids[0]}"
+        set_people(c, ids, name=name, tier=people_mod.best_tier(r["tier"] for r in rows), hidden=int(all(r["hidden"] for r in rows)))
+        c.commit()
+        out = people_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/people/{person_id}")
+    def edit_person(person_id: int, body: PersonEdit):
+        """Rename, rank or hide a person. It applies to every face group that is that person;
+        giving a name that someone else already has merges the two."""
+        c = con()
+        ids = same_person(c, person_id)
+        fields = body.model_dump(exclude_unset=True)
+        if "name" in fields:
+            name = (fields["name"] or "").strip() or None
+            if name:
+                joined = c.execute("SELECT tier, hidden FROM people WHERE name = ? AND id NOT IN ({})".format(",".join("?" * len(ids))), [name, *ids]).fetchall()
+                set_people(c, ids, name=name)
+                if joined:  # joining an existing person: one rank and one visibility for all of them
+                    everyone = same_person(c, person_id)
+                    mine = c.execute("SELECT tier FROM people WHERE id = ?", (person_id,)).fetchone()["tier"]
+                    set_people(c, everyone, tier=people_mod.best_tier([mine] + [j["tier"] for j in joined]), hidden=int(all(j["hidden"] for j in joined)))
+            else:
+                set_people(c, [person_id], name=None)
+                ids = [person_id]
+        ids = same_person(c, person_id)
+        if "tier" in fields:
+            if fields["tier"] not in (None, *people_mod.TIERS):
+                raise HTTPException(400, "Unknown rank.")
+            set_people(c, ids, tier=fields["tier"])
+        if fields.get("hidden") is not None:
+            set_people(c, ids, hidden=int(fields["hidden"]))
+        c.commit()
+        out = people_payload(c)
+        c.close()
+        return out
+
+    # ---------------------------------------------------------------- photo highlights
+
+    @app.get("/api/highlights")
+    def get_highlights(count: int | None = None, period: str | None = None):
+        p = proj()
+        if count or period:  # remember the choice with the project
+            if count:
+                p.settings["highlights_count"] = max(1, min(int(count), 50))
+            if period in highlights.PERIODS:
+                p.settings["highlights_period"] = period
+            p.save()
+        c = con()
+        out = highlights.suggest(c, int(p.settings["highlights_count"]), p.settings["highlights_period"])
+        c.close()
+        return {"periods": out, "count": p.settings["highlights_count"], "period": p.settings["highlights_period"]}
+
+    @app.post("/api/highlights")
+    def choose_highlights(body: Flag):
+        c = con()
+        c.executemany("UPDATE media SET calendar = ? WHERE id = ?", [(int(body.on), i) for i in body.ids])
+        c.commit()
+        c.close()
+        return {"updated": len(body.ids)}
+
+    @app.post("/api/highlights/export")
+    def export_highlights(body: ExportRequest):
+        """Copy the highlights into one folder per period. Originals are never moved or changed."""
+        p = proj()
+        dest = Path(body.folder.strip().strip('"')) if body.folder else p.root / "photo-highlights"
+        c = con()
+        out = highlights.export(c, dest, int(p.settings["highlights_count"]), p.settings["highlights_period"])
+        c.close()
+        return out
+
+    # ---------------------------------------------------------------- the film
+
+    def edit_payload(c) -> dict:
+        rows = edit.load(c)
+        items = []
+        for r in rows:
+            middle = (r["src_in"] + r["src_out"]) / 2 if r["kind"] == "video" else 0.0
+            thumb = c.execute("SELECT path FROM thumbs WHERE media_id = ? ORDER BY ABS(t - ?) LIMIT 1", (r["media_id"], middle)).fetchone()
+            items.append({
+                "id": r["id"], "media_id": r["media_id"], "role": r["role"], "kind": r["kind"], "src_in": r["src_in"], "src_out": r["src_out"],
+                "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
+                "event_id": r["event_id"],
+                "name": Path(r["path"]).name, "media_duration": r["media_duration"],
+            })
+        p = proj()
+        keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
+        events = {}
+        for e in c.execute("SELECT a.event_id, a.data, a.weight, e.t0 FROM events_ai a JOIN events e ON e.id = a.event_id"):
+            events[e["event_id"]] = {**json.loads(e["data"]), "weight": e["weight"], "date": e["t0"][:10]}
+        return {"items": items, "stats": edit.stats(rows), "settings": {k: p.settings[k] for k in keys}, "music": len(p.music),
+                "events": events}
+
+    @app.get("/api/edit")
+    def get_edit():
+        c = con()
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/edit/build")
+    def build_edit(body: BuildRequest):
+        p = proj()
+        if body.target_minutes:
+            p.settings["target_minutes"] = max(0.5, min(body.target_minutes, 120.0))
+            p.save()
+        c = con()
+        edit.build(c, p.root, p.settings)
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/edit/item")
+    def edit_item(body: ItemEdit):
+        """Change where a shot starts and ends. The item is then yours: rebuilding leaves it alone."""
+        c = con()
+        row = c.execute("SELECT e.*, m.kind, m.duration FROM edit_items e JOIN media m ON m.id = e.media_id WHERE e.id = ?", (body.id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        limit = row["duration"] if row["kind"] == "video" else 30.0
+        a, b = max(0.0, body.src_in), min(limit or body.src_out, body.src_out)
+        if b - a < 0.5:
+            raise HTTPException(400, "A shot needs to last at least half a second.")
+        c.execute("UPDATE edit_items SET src_in = ?, src_out = ?, manual = 1 WHERE id = ?", (a, b, body.id))
+        c.commit()
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/edit/lock")
+    def lock_item(body: ItemLock):
+        """Lock a shot so rebuilding leaves it alone, or make it the film's opening or closing shot."""
+        c = con()
+        if c.execute("SELECT 1 FROM edit_items WHERE id = ?", (body.id,)).fetchone() is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        if body.anchor not in (None, "start", "end", "none"):
+            raise HTTPException(400, "A shot can open the film, close it, or neither.")
+        edit.set_lock(c, body.id, body.locked, "keep" if body.anchor is None else body.anchor)
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/edit/add")
+    def add_item(body: ItemAdd):
+        """Put a file from the library into the film straight away, locked in."""
+        c = con()
+        media_row(c, body.media_id)
+        new_id = edit.add_media(c, proj().settings, body.media_id)
+        out = edit_payload(c)
+        out["added"] = new_id
+        c.close()
+        return out
+
+    @app.post("/api/edit/remove")
+    def remove_item(body: ItemRemove):
+        """Take a shot out of the film and remember not to offer that moment again."""
+        c = con()
+        row = c.execute("SELECT * FROM edit_items WHERE id = ?", (body.id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        c.execute("INSERT INTO edit_rejects (media_id, src_in, src_out) VALUES (?, ?, ?)", (row["media_id"], row["src_in"], row["src_out"]))
+        c.execute("DELETE FROM edit_items WHERE id = ?", (body.id,))
+        if body.never:
+            c.execute("UPDATE media SET choice = 'exclude' WHERE id = ?", (row["media_id"],))
+            c.execute("DELETE FROM edit_items WHERE media_id = ?", (row["media_id"],))
+        c.commit()
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/settings")
+    def change_settings(body: Settings):
+        p = proj()
+        changed = body.model_dump(exclude_unset=True)
+        allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
+                   "highlights_period": ("day", "week", "month", "year")}
+        for key, value in changed.items():
+            if key == "name":
+                if (value or "").strip():
+                    p.name = value.strip()  # the folder on disk keeps its original name
+            elif key == "target_minutes":
+                if value:
+                    p.settings[key] = max(0.5, min(float(value), 120.0))
+            elif key in ("date_from", "date_to"):
+                value = (value or "").strip()
+                if value:
+                    try:
+                        datetime.strptime(value, "%Y-%m-%d")
+                    except ValueError:
+                        raise HTTPException(400, "Dates look like 2026-12-24.")
+                p.settings[key] = value
+            elif key in allowed:
+                if value not in allowed[key]:
+                    raise HTTPException(400, f"Unknown {key}: {value}")
+                p.settings[key] = value
+            elif key == "highlights_count":
+                p.settings[key] = max(1, min(int(value or 1), 50))
+            else:
+                p.settings[key] = value
+        if p.settings["date_from"] and p.settings["date_to"] and p.settings["date_from"] > p.settings["date_to"]:
+            raise HTTPException(400, "The first date must come before the last.")
+        p.save()
+        if {"date_from", "date_to"} & changed.keys():
+            # Media outside the dates is set aside straight away, and the events are regrouped.
+            c = con()
+            ingest_mod.apply_date_range(c, p.settings["date_from"] or None, p.settings["date_to"] or None)
+            events_mod.build(c, float(p.settings["event_gap_hours"]))
+            c.close()
+        return {"name": p.name, **{k: p.settings[k] for k in SETTING_KEYS}, "size": list(render.output_size(p.settings))}
+
+    def smart_status() -> dict:
+        p = proj()
+        run = state.get("direct")
+        info = {"fraction": 0.0, "message": ""}
+        status = p.root / "output" / "direct.json"
+        if status.exists():
+            try:
+                info = json.loads(status.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        # Running if this app started it, or if it was started from a terminal (it holds the project's lock).
+        active = (run is not None and run.poll() is None) or (bool(info.get("running")) and is_running(p.root))
+        if not active and info.get("running"):
+            info = {"fraction": info.get("fraction", 0.0), "message": "Stopped. Press the button to carry on from where it left off."}
+        info["running"] = active
+        c = con()
+        s = pipeline.summary(c)
+        info.update(described=s["described"], describe_pending=s["describe_pending"],
+                    events=c.execute("SELECT COUNT(*) FROM events_ai").fetchone()[0],
+                    voices=c.execute("SELECT COUNT(*) FROM voices").fetchone()[0],
+                    vision_model=p.settings["vision_model"], planner_model=p.settings["planner_model"],
+                    planner_elsewhere=bool(p.settings.get("planner_url")))
+        c.close()
+        return info
+
+    @app.get("/api/smart")
+    def get_smart():
+        return smart_status()
+
+    @app.post("/api/smart")
+    def do_smart(body: RunAction):
+        p = proj()
+        run = state.get("direct")
+        if body.action == "start":
+            if run is not None and run.poll() is None:
+                raise HTTPException(409, "It is already running.")
+            (p.root / "output").mkdir(parents=True, exist_ok=True)
+            (p.root / "output" / "direct.json").write_text(json.dumps({"fraction": 0.0, "message": "Starting", "running": True}), encoding="utf-8")
+            log = open(p.root / "output" / "direct.log", "w", encoding="utf-8")
+            state["direct"] = subprocess.Popen([sys.executable, "-m", "avd", "direct", "--project", str(p.root)],
+                                               stdout=log, stderr=subprocess.STDOUT, cwd=str(workspace))
+        elif body.action == "stop":
+            if run is not None and run.poll() is None:
+                run.terminate()
+        else:
+            raise HTTPException(400, "Unknown action.")
+        return smart_status()
+
+    @app.get("/api/voices")
+    def get_voices():
+        c = con()
+        out = [{"id": v["id"], "name": v["name"], "suggested": bool(v["suggested"]), "n_segments": v["n_segments"],
+                "media_id": v["media_id"], "t0": v["t0"], "t1": v["t1"]}
+               for v in c.execute("SELECT v.*, s.media_id, s.t0, s.t1 FROM voices v LEFT JOIN speech s ON s.id = v.sample_speech ORDER BY v.n_segments DESC")]
+        c.close()
+        return {"voices": out}
+
+    @app.post("/api/voices/{voice_id}")
+    def name_voice(voice_id: int, body: VoiceEdit):
+        from . import voices
+
+        c = con()
+        if c.execute("SELECT 1 FROM voices WHERE id = ?", (voice_id,)).fetchone() is None:
+            raise HTTPException(404, "No such voice.")
+        voices.set_name(c, voice_id, body.name)
+        c.close()
+        return get_voices()
+
+    def render_status() -> dict:
+        p = proj()
+        run = state.get("render")
+        active = run is not None and run.poll() is None
+        info = {"fraction": 0.0, "message": ""}
+        status = p.root / "output" / "render.json"
+        if status.exists():
+            try:
+                info = json.loads(status.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        if not active and info.get("running") and not info.get("done") and not info.get("error"):
+            info = {"fraction": 0.0, "message": "Stopped before it finished."}
+        info["running"] = active
+        return info
+
+    @app.get("/api/edit/render")
+    def get_render():
+        return render_status()
+
+    @app.post("/api/edit/render")
+    def do_render(body: RenderRequest):
+        p = proj()
+        run = state.get("render")
+        if body.action == "start":
+            if run is not None and run.poll() is None:
+                raise HTTPException(409, "A render is already running.")
+            cmd = [sys.executable, "-m", "avd", "render", "--project", str(p.root)]
+            if body.seconds:
+                cmd += ["--seconds", str(body.seconds)]
+            if body.preview:
+                cmd.append("--preview")
+            (p.root / "output").mkdir(parents=True, exist_ok=True)
+            (p.root / "output" / "render.json").write_text(json.dumps({"fraction": 0.0, "message": "Starting", "running": True}), encoding="utf-8")
+            log = open(p.root / "output" / "render.log", "w", encoding="utf-8")
+            state["render"] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=str(workspace))
+        elif body.action == "stop":
+            if run is not None and run.poll() is None:
+                run.terminate()
+        else:
+            raise HTTPException(400, "Unknown action.")
+        return render_status()
+
+    @app.post("/api/edit/export")
+    def do_export():
+        from . import fcpxml
+
+        p = proj()
+        c = con()
+        try:
+            return fcpxml.export(c, p, p.root / "output")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        finally:
+            c.close()
+
+    @app.get("/output/{name}")
+    def output_file(name: str):
+        base = (proj().root / "output").resolve()
+        target = (base / name).resolve()
+        if target.parent != base or not target.is_file():
+            raise HTTPException(404)
+        return FileResponse(target)
+
+    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    return app

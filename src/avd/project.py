@@ -1,0 +1,112 @@
+"""A project: a folder holding the config, the library database and the analysis cache."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CONFIG_NAME = "project.json"
+
+DEFAULT_SETTINGS = {
+    "whisper_model": "auto",  # auto = large-v3-turbo on GPU, small on CPU
+    "language": None,  # None = detect per clip
+    "analysis_fps": 6.0,  # how often video is sampled for quality/motion signals
+    "thumb_interval": 2.0,  # seconds between preview frames (also used for faces)
+    "event_gap_hours": 6.0,  # a gap this long between captures starts a new event
+    "face_match": 0.42,  # cosine similarity needed to join a person cluster
+    "workers": 4,  # parallel video-decoding processes
+    # Understanding: models served by Ollama on this computer unless you say otherwise
+    "llm_url": "http://127.0.0.1:11434",
+    "vision_model": "qwen3-vl:8b-instruct",  # describes what happens in clips and photos (answers directly: fast)
+    "planner_model": "qwen3-vl:8b",  # reads descriptions and transcripts and plans the film (reasons first: slower, wiser)
+    "planner_url": None,  # set to an OpenAI-compatible address to plan elsewhere (text only is sent)
+    "planner_api_key": None,  # or the AVD_PLANNER_KEY environment variable
+    "allow_cloud_vision": False,  # pictures only ever go to this computer unless this is switched on
+    "brief": "",  # in your words: who you are and what matters in this film
+    "mood": "",  # the feeling you want, e.g. "Warm and nostalgic"; guides which moments are chosen
+    "story": "",  # the planning model's outline of the year, written when it directs the film
+    "describe_parallel": 2,  # requests sent to the model at once
+    # Only media taken between these dates (YYYY-MM-DD, inclusive) is used; empty means no limit
+    "date_from": "",
+    "date_to": "",
+    # The film
+    "target_minutes": 18.0,
+    "speech_share": 0.22,  # how much of the film is people talking (music dips underneath)
+    "photo_share": 0.10,
+    "photo_seconds": 2.5,
+    "max_event_share": 0.10,  # no single day takes more than this much of the film
+    "broll_gain_db": -20.0,  # original sound under music-led video
+    "duck_db": -12.0,  # how far the music dips under speech
+    # Title cards: off unless you turn them on. Empty text means the default message,
+    # "Welcome to <project>" and "Thanks for watching <project>".
+    "start_card": False,
+    "start_text": "",
+    "start_card_seconds": 5.0,
+    "end_card": False,
+    "end_text": "",
+    "end_card_seconds": 10.0,
+    "end_card_photo": True,  # show a photo on the closing card
+    "end_photo": None,  # media id; None = pick a group photo automatically
+    "end_font": None,  # path to a .ttf; None = a handwriting font if one is installed
+    # The finished file
+    "resolution": "1080p",  # 480p | 720p | 1080p | 1440p | 4k
+    "aspect": "16:9",  # 16:9 | 9:16 | 4:3 | 16:10 | 1:1 | 21:9
+    "quality": "high",  # low | medium | high | lossless
+    "codec": "h264",  # h264 | hevc | av1 | mpeg4
+    "frame_rate": 30,
+    # Photo highlights: the best few photos from each period
+    "highlights_count": 5,
+    "highlights_period": "month",  # day | week | month | year
+}
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "project"
+
+
+@dataclass
+class Project:
+    root: Path
+    name: str
+    sources: list[str] = field(default_factory=list)
+    music: list[str] = field(default_factory=list)
+    settings: dict = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
+
+    @property
+    def db_path(self) -> Path:
+        return self.root / "library.db"
+
+    @property
+    def cache(self) -> Path:
+        return self.root / "cache"
+
+    def save(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        data = {"name": self.name, "sources": self.sources, "music": self.music, "settings": self.settings}
+        (self.root / CONFIG_NAME).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, root: Path) -> "Project":
+        data = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
+        settings = {**DEFAULT_SETTINGS, **data.get("settings", {})}
+        return cls(root=root, name=data["name"], sources=data.get("sources", []), music=data.get("music", []), settings=settings)
+
+
+def find_project(path: Path | None, cwd: Path | None = None) -> Project:
+    """Resolve which project a command refers to: an explicit path, the current
+    folder, or the only project under ./projects."""
+    cwd = cwd or Path.cwd()
+    if path is not None:
+        if not (path / CONFIG_NAME).exists():
+            raise FileNotFoundError(f"No {CONFIG_NAME} in {path}")
+        return Project.load(path)
+    if (cwd / CONFIG_NAME).exists():
+        return Project.load(cwd)
+    candidates = sorted(p.parent for p in (cwd / "projects").glob(f"*/{CONFIG_NAME}"))
+    if len(candidates) == 1:
+        return Project.load(candidates[0])
+    if not candidates:
+        raise FileNotFoundError('No project found. Create one with: avd new "My Video"')
+    names = ", ".join(c.name for c in candidates)
+    raise FileNotFoundError(f"Several projects found ({names}). Pick one with --project projects/<name>")

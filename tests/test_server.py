@@ -1,0 +1,204 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import make_photo, make_video
+from avd import db, people, pipeline
+from avd.ingest import ingest
+from avd.project import Project
+from avd.runlock import RunLock, is_running
+from avd.server import create_app
+
+
+@pytest.fixture
+def client(tmp_path: Path):
+    src = tmp_path / "source"
+    (src / "July trip").mkdir(parents=True)
+    make_video(src / "July trip" / "20260704_101500.mp4", [(1, 90, 3.0), (2, 170, 3.0)])
+    make_photo(src / "July trip" / "DSC_0001.jpg", 3, size=(1500, 2000), exif_date="2026:07:04 10:20:00")
+    make_photo(src / "July trip" / "DSC_0002.jpg", 4, size=(1500, 2000), exif_date="2026:07:04 15:00:00")
+    make_photo(src / "DSC_0003.jpg", 5, size=(1500, 2000), exif_date="2026:08:24 18:00:00")
+    proj = Project(root=tmp_path / "projects" / "test", name="Test", sources=[str(src)])
+    proj.settings["workers"] = 1
+    proj.save()
+    con = db.connect(proj.db_path)
+    ingest(con, proj.sources)
+    pipeline.run_visual(proj, con, faces=False)
+    pipeline.run_events(proj, con)
+    # Three face groups, as analysis would leave them.
+    rng = np.random.default_rng(1)
+    for person, centre in enumerate(rng.normal(size=(3, 128))):
+        for _ in range(4):
+            con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, embedding) VALUES (?, 0, .4, .3, .2, .3, .9, 90, ?)",
+                        (person + 1, (centre + 0.3 * rng.normal(size=128)).astype(np.float32).tobytes()))
+    people.rebuild(con, proj.root, 0.42)
+    con.close()
+    return TestClient(create_app(tmp_path, proj))
+
+
+def test_state_and_library(client):
+    state = client.get("/api/state").json()
+    assert state["project"]["name"] == "Test" and state["project"]["running"] is False
+    assert state["projects"] == [{"slug": "test", "name": "Test"}]
+
+    lib = client.get("/api/library").json()
+    assert len(lib["items"]) == 4
+    assert sorted(lib["folders"]) == ["source", "source/July trip"]
+    video = next(i for i in lib["items"] if i["k"] == "v")
+    assert video["n"] == 3 and video["d"] == 6.0 and video["th"].startswith("cache/thumbs/")
+    assert client.get(f"/{video['th']}").headers["content-type"] == "image/jpeg"
+    assert [i["t"][:10] for i in lib["items"]] == ["2026-07-04", "2026-07-04", "2026-07-04", "2026-08-24"]
+
+
+def test_choices_trim_and_detail(client):
+    lib = client.get("/api/library").json()
+    video = next(i for i in lib["items"] if i["k"] == "v")
+    photo = next(i for i in lib["items"] if i["k"] == "p")
+    assert client.post("/api/choice", json={"ids": [video["id"]], "choice": "pin"}).json() == {"updated": 1}
+    assert client.post("/api/choice", json={"ids": [photo["id"]], "choice": "exclude"}).status_code == 200
+    assert client.post("/api/choice", json={"ids": [photo["id"]], "choice": "maybe"}).status_code == 400
+    choices = {i["id"]: i["c"] for i in client.get("/api/library").json()["items"]}
+    assert choices[video["id"]] == "pin" and choices[photo["id"]] == "exclude"
+
+    assert client.post("/api/trim", json={"id": video["id"], "trim_in": 1.5, "trim_out": 4.0}).status_code == 200
+    assert client.post("/api/trim", json={"id": video["id"], "trim_in": 4.0, "trim_out": 1.0}).status_code == 400
+    detail = client.get(f"/api/media/{video['id']}").json()
+    assert (detail["trim_in"], detail["trim_out"], detail["choice"]) == (1.5, 4.0, "pin")
+    assert len(detail["thumbs"]) == 3 and detail["name"] == "20260704_101500.mp4"
+    assert client.get("/api/search", params={"q": "July trip"}).json()["ids"]
+    assert client.get("/api/media/99999").status_code == 404
+
+
+def test_files_are_served_by_id_only(client):
+    video = next(i for i in client.get("/api/library").json()["items"] if i["k"] == "v")
+    r = client.get(f"/file/{video['id']}", headers={"Range": "bytes=0-99"})
+    assert r.status_code == 206 and len(r.content) == 100  # seeking in the player needs ranges
+    assert client.get("/file/99999").status_code == 404
+    # The cache route cannot be used to read outside the project's cache folder.
+    assert client.get("/cache/../project.json").status_code == 404
+    assert client.get("/cache/%2e%2e/library.db").status_code == 404
+    assert client.get("/api/quickthumb/1").headers["content-type"] == "image/jpeg"
+
+
+def test_only_local_json_requests(client):
+    assert client.get("/api/state", headers={"host": "evil.example"}).status_code == 403
+    # A cross-site form post cannot change anything.
+    assert client.post("/api/choice", data={"ids": "1"}).status_code == 415
+
+
+def test_people_ranks_and_merging(client):
+    groups = client.get("/api/people").json()["people"]
+    assert len(groups) == 3 and all(g["tier"] is None and len(g["ids"]) == 1 for g in groups)
+    a, b, c = (g["id"] for g in groups)
+
+    # Rank one, then give a second group the same name: they become one person with that rank.
+    client.post(f"/api/people/{a}", json={"name": "Robin", "tier": "star"})
+    after = client.post(f"/api/people/{b}", json={"name": " Robin "}).json()["people"]
+    assert len(after) == 2
+    robin = after[0]  # ranked people come first
+    assert (robin["name"], robin["tier"], sorted(robin["ids"])) == ("Robin", "star", sorted([a, b]))
+    assert robin["n_media"] == 2 and len(robin["looks"]) == 1  # the other face group is kept as a second look
+    assert after[1]["name"] is None and after[1]["tier"] is None
+
+    # Changing the rank or the name through either group changes the whole person.
+    changed = client.post(f"/api/people/{b}", json={"tier": "costar", "name": "Katherine"}).json()["people"][0]
+    assert (changed["name"], changed["tier"], len(changed["ids"])) == ("Katherine", "costar", 2)
+    assert client.post(f"/api/people/{a}", json={"tier": "villain"}).status_code == 400
+    cleared = client.post(f"/api/people/{a}", json={"tier": None}).json()["people"]
+    assert all(g["tier"] is None for g in cleared)
+
+    hidden = client.post(f"/api/people/{c}", json={"hidden": True}).json()["people"]
+    assert {g["id"]: g["hidden"] for g in hidden}[c] is True
+    assert client.post("/api/people/999", json={"name": "x"}).status_code == 404
+
+
+def test_explicit_merge(client):
+    a, b, c = (g["id"] for g in client.get("/api/people").json()["people"])
+    assert client.post("/api/people/merge", json={"ids": [a]}).status_code == 400
+    # Two unnamed groups: merged under a placeholder name to be changed later.
+    merged = client.post("/api/people/merge", json={"ids": [a, b]}).json()["people"]
+    assert len(merged) == 2
+    one = next(g for g in merged if len(g["ids"]) == 2)
+    assert one["name"] == f"Person {min(a, b)}"
+    # Merging in a ranked, named group: the name and the rank carry over to all three.
+    client.post(f"/api/people/{c}", json={"name": "Grandma", "tier": "character"})
+    everyone = client.post("/api/people/merge", json={"ids": [c, a]}).json()["people"]
+    assert len(everyone) == 1 and everyone[0]["tier"] == "character" and len(everyone[0]["ids"]) == 3
+    assert everyone[0]["name"] in ("Grandma", f"Person {min(a, b)}")
+
+
+def test_labels_survive_reclustering(client, tmp_path):
+    groups = client.get("/api/people").json()["people"]
+    client.post(f"/api/people/{groups[0]['id']}", json={"name": "Robin", "tier": "star"})
+    client.post(f"/api/people/{groups[2]['id']}", json={"hidden": True})
+    root = tmp_path / "projects" / "test"
+    con = db.connect(root / "library.db")
+    people.rebuild(con, root, 0.42)
+    con.close()
+    after = client.get("/api/people").json()["people"]
+    assert sum(g["name"] == "Robin" and g["tier"] == "star" for g in after) == 1
+    assert sum(g["hidden"] for g in after) == 1
+
+
+def test_rank_decides_what_a_face_is_worth():
+    w = people.weight
+    assert w("star", "Robin", 0) > w("costar", "Mum", 0) > w("character", "Grandma", 0) > w(None, "Neighbour", 0)
+    assert w(None, "Neighbour", 0) > w(None, None, 0) > w("extra", "Waiter", 0) > w("star", "Robin", 1)  # hidden beats everything, downwards
+    assert people.best_tier(["extra", None, "costar"]) == "costar" and people.best_tier([None]) is None
+
+
+def test_photo_highlights_per_period_and_export(client, tmp_path):
+    got = client.get("/api/highlights").json()
+    assert (got["count"], got["period"]) == (5, "month")
+    assert [p["key"] for p in got["periods"]] == ["2026-07", "2026-08"] and got["periods"][0]["label"] == "July 2026"
+    assert all(i["pick"] and i["thumb"] for p in got["periods"] for i in p["items"])  # fewer photos than asked for: all are picks
+
+    # One best photo per period: the automatic pick is exported with no clicks at all.
+    one = client.get("/api/highlights", params={"count": 1, "period": "month"}).json()
+    assert [sum(i["pick"] for i in p["items"]) for p in one["periods"]] == [1, 1]
+    out = tmp_path / "highlights"
+    result = client.post("/api/highlights/export", json={"folder": str(out)}).json()
+    assert (result["chosen"], result["copied"], result["periods"]) == (2, 2, 2)
+    assert len(list((out / "2026-07 July 2026").glob("*.jpg"))) == 1 and (out / "2026-08 August 2026" / "DSC_0003.jpg").is_file()
+    assert client.post("/api/highlights/export", json={"folder": str(out)}).json()["copied"] == 0  # no duplicates on repeat
+
+    # Choosing a photo yourself replaces the automatic pick for that period.
+    july = one["periods"][0]["items"]
+    other = next(i["id"] for i in july if not i["pick"])
+    client.post("/api/highlights", json={"ids": [other], "on": True})
+    again = client.get("/api/highlights").json()["periods"][0]["items"]
+    assert next(i for i in again if i["id"] == other)["chosen"] is True
+    out2 = tmp_path / "highlights2"
+    client.post("/api/highlights/export", json={"folder": str(out2)})
+    assert len(list((out2 / "2026-07 July 2026").glob("*.jpg"))) == 1
+
+    # Other periods group differently; the choice is remembered with the project.
+    assert len(client.get("/api/highlights", params={"period": "day"}).json()["periods"]) == 2
+    assert [p["key"] for p in client.get("/api/highlights", params={"period": "year"}).json()["periods"]] == ["2026"]
+    assert client.get("/api/highlights").json()["period"] == "year"
+
+
+def test_projects_and_sources(client, tmp_path):
+    extra = tmp_path / "more"
+    extra.mkdir()
+    state = client.post("/api/sources", json={"add": str(extra)}).json()
+    assert str(extra) in state["project"]["sources"]
+    assert client.post("/api/sources", json={"add": str(tmp_path / "nope")}).status_code == 400
+    assert str(extra) not in client.post("/api/sources", json={"remove": str(extra)}).json()["project"]["sources"]
+    assert client.post("/api/music", json={"add": str(extra)}).status_code == 400
+
+    created = client.post("/api/projects", json={"name": "Second Film"}).json()
+    assert created["project"]["slug"] == "second-film" and len(created["projects"]) == 2
+    assert client.get("/api/library").json()["items"] == []
+    assert client.post("/api/open", json={"slug": "test"}).json()["project"]["name"] == "Test"
+    assert client.post("/api/open", json={"slug": "../../etc"}).status_code == 404
+
+
+def test_run_lock(tmp_path):
+    assert not is_running(tmp_path)
+    with RunLock(tmp_path):
+        assert is_running(tmp_path)
+        assert not RunLock(tmp_path).acquire()
+    assert not is_running(tmp_path)
