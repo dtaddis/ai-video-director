@@ -34,11 +34,11 @@ EVENT_SCHEMA = llm.obj(
 YEAR_SCHEMA = llm.obj(
     story={"type": "string"},
     headline={"type": "array", "items": {"type": "integer"}},
-    supporting={"type": "array", "items": {"type": "integer"}},
     leave_out={"type": "array", "items": {"type": "integer"}},
 )
 # An event's share of the film by the place the director gave it.
-HEADLINE, SUPPORTING, LEFT_OUT = 10.0, 5.0, 0.0
+HEADLINE, LEFT_OUT = 10.0, 0.0
+RULES_VERSION = "3"  # bump when the instructions below change, so stored answers are not reused
 
 EVENT_SYSTEM = """You are helping a family choose the highlights for their film of the year.
 {brief}
@@ -63,9 +63,8 @@ Below is every event of the year, one per line, in date order: id | date | title
 Reply with:
 - story: two or three sentences describing the arc of this family's year as the film should tell it. Mention only things that appear in the list; do not invent scenes.
 - headline: the ids of the {n_head} or so events that define this year. They get the most screen time. Prefer real occasions (birthdays, Christmas, holidays away, performances, ceremonies, achievements) and spread them across the year rather than choosing several from the same week.
-- supporting: the ids of up to {n_support} more events that give the year its character and should each get a short sequence. Make sure every month with material has at least one headline or supporting event.
 - leave_out: the ids of events that should not appear at all: errands, screens, objects, dull or accidental recordings.
-Every other event appears only briefly, if at all. An id must not be in more than one list."""
+Every other event gets a share that follows its importance. An id must not be in both lists."""
 @dataclass
 class Dossier:
     event_id: int
@@ -174,17 +173,18 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     """Run both passes and store the result. Events already read with the same content are not asked about again."""
     ep = llm.endpoint(settings, "planner")
     brief = _brief(settings, con)
+    think = settings.get("planner_think")  # None leaves the model's own habit alone
     todo = dossiers(con, root)
     known = {r["event_id"]: r["digest"] for r in con.execute("SELECT event_id, digest FROM events_ai")}
     live = {d.event_id for d in todo}
     con.executemany("DELETE FROM events_ai WHERE event_id = ?", [(e,) for e in known if e not in live])
-    salt = ep.model + brief
+    salt = RULES_VERSION + ep.model + brief  # anything that would change an answer makes events be read again
     fresh = [d for d in todo if known.get(d.event_id) != d.digest(salt)]
     failed = 0
 
     def read(d: Dossier):
         try:
-            return d, _ask(ep, EVENT_SYSTEM.format(brief=brief), d.text, EVENT_SCHEMA, max_tokens=900, num_ctx=8192)
+            return d, _ask(ep, EVENT_SYSTEM.format(brief=brief), d.text, EVENT_SCHEMA, max_tokens=900, num_ctx=8192, think=think)
         except Exception as exc:  # one bad answer must not stop the rest
             return d, exc
 
@@ -197,6 +197,12 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                 continue
             data = {k: reply.get(k) for k in ("title", "summary", "category", "importance")}
             data["importance"] = int(min(5, max(1, data["importance"] or 3)))
+            title = (data.get("title") or "").strip()
+            # Small models love to call things a "first". Keep the word only when the event's own notes use it.
+            if "first" in title.lower() and "first" not in d.text.lower():
+                title = " ".join(w for w in title.split() if w.lower() not in ("first", "first-ever")).strip()
+                title = title[:1].upper() + title[1:]
+            data["title"] = title or "Untitled"
             con.execute("INSERT OR REPLACE INTO events_ai (event_id, digest, data, weight) VALUES (?, ?, ?, NULL)",
                         (d.event_id, d.digest(salt), json.dumps(data)))
             for c in d.moments.values():
@@ -222,25 +228,27 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
             progress(0.92, "Weighing up the whole year")
         try:
             n_head = max(3, min(12, round(len(lines) * 0.06)))
-            n_support = max(5, min(30, round(len(lines) * 0.15)))
-            reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head, n_support=n_support),
-                         "\n".join(lines), YEAR_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)))
+            reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head),
+                         "\n".join(lines), YEAR_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)), think=think)
             story = reply.get("story") or ""
-            known_ids = {r["event_id"] for r in rows}
-            # Later lists never override earlier ones: an event named as a headline stays one.
-            for ids, weight in ((reply.get("leave_out"), LEFT_OUT), (reply.get("supporting"), SUPPORTING), (reply.get("headline"), HEADLINE)):
-                for event_id in ids or []:
-                    if event_id in known_ids:
-                        weights[int(event_id)] = weight
+            importance_of = {r["event_id"]: json.loads(r["data"])["importance"] for r in rows}
+            for event_id in reply.get("leave_out") or []:
+                if importance_of.get(event_id, 5) <= 2:  # never drop an event that was judged to matter
+                    weights[int(event_id)] = LEFT_OUT
+            # Small models do not keep to a limit, so it is enforced here: the first few it names,
+            # and only events that were themselves judged at least ordinary-with-character.
+            headline = [e for e in dict.fromkeys(reply.get("headline") or []) if importance_of.get(e, 0) >= 3]
+            for event_id in headline[:n_head]:
+                weights[int(event_id)] = HEADLINE
         except Exception as exc:
             failed += 1
             problem = f"The year could not be weighed up ({type(exc).__name__}: {exc}); each event's own importance was used instead."
-    ranked = bool(weights)
     for r in rows:
         importance = json.loads(r["data"])["importance"]
-        # Events in none of the lists appear briefly; with no lists at all, importance alone decides.
-        fallback = {5: 2.5, 4: 2.0, 3: 1.2, 2: 0.6, 1: 0.2}[importance] if ranked else {5: 7.0, 4: 3.5, 3: 1.5, 2: 0.6, 1: 0.2}[importance]
-        con.execute("UPDATE events_ai SET weight = ? WHERE event_id = ?", (weights.get(r["event_id"], fallback), r["event_id"]))
+        # Below the headline events, each event's own importance sets its share: a defining
+        # occasion gets a sequence, a memorable day a few shots, an ordinary one a glimpse.
+        by_importance = {5: 6.0, 4: 4.0, 3: 1.5, 2: 0.5, 1: 0.0}[importance]
+        con.execute("UPDATE events_ai SET weight = ? WHERE event_id = ?", (weights.get(r["event_id"], by_importance), r["event_id"]))
     con.commit()
     if progress:
         progress(1.0, "Done")

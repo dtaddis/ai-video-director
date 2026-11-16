@@ -19,7 +19,8 @@ DEFAULT_SETTINGS = {
     # Understanding: models served by Ollama on this computer unless you say otherwise
     "llm_url": "http://127.0.0.1:11434",
     "vision_model": "qwen3-vl:8b-instruct",  # describes what happens in clips and photos (answers directly: fast)
-    "planner_model": "qwen3-vl:8b",  # reads descriptions and transcripts and plans the film (reasons first: slower, wiser)
+    "planner_model": "qwen3-vl:8b-instruct",  # reads descriptions and transcripts and plans the film (the same model: one download)
+    "planner_think": None,  # False makes a "thinking" planner answer directly: much faster, slightly less careful
     "planner_url": None,  # set to an OpenAI-compatible address to plan elsewhere (text only is sent)
     "planner_api_key": None,  # or the AVD_PLANNER_KEY environment variable
     "allow_cloud_vision": False,  # pictures only ever go to this computer unless this is switched on

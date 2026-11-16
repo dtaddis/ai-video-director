@@ -113,10 +113,11 @@ def test_director_decides_what_the_film_is_about(film, monkeypatch):  # noqa: F8
         asked.append(user)
         if schema is director.EVENT_SCHEMA:
             ids = [w.rstrip(":") for w in user.split() if w.startswith("m") and w[1:].isdigit()]
-            return {"title": "Birthday at home", "summary": "Presents are opened.", "category": "birthday", "importance": 4,
+            first_day = "01 July" in user
+            return {"title": "First birthday at home", "summary": "Presents are opened.", "category": "birthday", "importance": 4 if first_day or "04 July" in user else 2,
                     "ratings": [{"id": i, "rating": 5 if i == "m1" else 2} for i in ids]}
         # The year: only the first and last days matter.
-        return {"story": "A year of birthdays.", "headline": [events[0], events[-1]], "supporting": [], "leave_out": events[1:-1]}
+        return {"story": "A year of birthdays.", "headline": [events[0], events[-1]], "leave_out": events[1:-1]}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     proj.settings["brief"] = "We are a family of four; birthdays matter most."
@@ -134,7 +135,9 @@ def test_director_decides_what_the_film_is_about(film, monkeypatch):  # noqa: F8
 
     items = edit.build(con, proj.root, proj.settings)
     used_events = {c.event_id for c in items}
-    assert {events[0], events[-1]} <= used_events and events[1] not in used_events  # the zero-weight day is left out
+    assert {events[0], events[-1]} <= used_events and events[1] not in used_events  # a dull day it asked to leave out is gone
+    titles = {json.loads(r[0])["title"] for r in con.execute("SELECT data FROM events_ai")}
+    assert titles == {"Birthday at home"}  # "first" was not in the notes, so it is not in the title
     assert all(c.media_id != junk for c in items)
     assert sum(c.seconds for c in items) > 12
 

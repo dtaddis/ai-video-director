@@ -71,15 +71,15 @@ without one, transcription falls back to the CPU.
 Downloaded on first use from their official sources and cached in `~/.cache/avd`: YuNet and SFace (face detection and
 recognition, from OpenCV Zoo), Whisper (via faster-whisper) and a WeSpeaker voice model (via sherpa-onnx).
 
-For *Let it direct*, install Ollama and pull the models (about 6 GB each):
+For *Let it direct*, install Ollama and pull the model (about 6 GB), which both watches and plans:
 
 ```bash
 ollama pull qwen3-vl:8b-instruct
-ollama pull qwen3-vl:8b
 ```
 
-Other models can be set per project with `vision_model` and `planner_model`; a larger planner such as `qwen3:30b`
-judges events more steadily if you have the memory for it.
+Other models can be set per project with `vision_model` and `planner_model`. A larger planner such as `qwen3:30b`
+judges events more steadily if you have the memory for it; set `planner_think` to `false` with models that reason
+at length before answering, or planning a year takes hours instead of minutes.
 
 ## Development
 

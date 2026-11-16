@@ -84,7 +84,8 @@ def parse_json(text: str) -> dict:
 
 
 def chat(ep: Endpoint, system: str, user: str, images: list[bytes] | None = None, schema: dict | None = None,
-         temperature: float = 0.2, max_tokens: int = 1024, num_ctx: int = 8192, timeout: float = 600) -> dict | str:
+         temperature: float = 0.2, max_tokens: int = 1024, num_ctx: int = 8192, timeout: float = 600,
+         think: bool | None = None) -> dict | str:
     """One question, one answer. With `schema`, the reply is parsed JSON matching it."""
     images = images or []
     if images and not ep.allow_images:
@@ -100,6 +101,8 @@ def chat(ep: Endpoint, system: str, user: str, images: list[bytes] | None = None
         }
         if schema:
             body["format"] = schema
+        if think is not None:
+            body["think"] = think  # only when asked: some models answer nothing at all with thinking switched off
         # Some models reason before they answer, and that reasoning is counted against
         # the reply length; give it room so the answer itself is not cut off.
         body["options"]["num_predict"] = max_tokens + 3000
