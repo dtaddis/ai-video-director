@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,9 @@ class Candidate:
     text: str = ""  # for speech: the words said, used to avoid showing the same line twice
     anchor: str | None = None  # 'start' or 'end': opens or closes the film whatever its date
     order_at: str | None = None  # set when you slide a shot along the timeline: it sorts as if taken then
+    # Pictures cut to while this shot's sound carries on: [{media_id, src_in, src_out, at}], `at`
+    # being seconds into this shot. How a long explanation shows what it is talking about.
+    covers: list = field(default_factory=list)
 
     @property
     def seconds(self) -> float:
@@ -373,6 +376,155 @@ def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = 
     return chosen
 
 
+COVER_LEN = 4.0  # seconds of a cutaway
+FIRST_COVER = 3.0  # let the speaker be seen before cutting away
+COVER_GAP = 3.0  # and seen again between cutaways
+COVER_NEAR = 15 * 60  # seconds: footage filmed this close in time may illustrate what is said
+
+
+def _seconds_apart(a: str, b: str) -> float:
+    from datetime import datetime
+
+    return abs((datetime.fromisoformat(a) - datetime.fromisoformat(b)).total_seconds())
+
+
+def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: list[Candidate] | None = None,
+               media: dict | None = None) -> list[Candidate]:
+    """Lay the film out from a script: each passage whole, in the script's order, with cutaways to
+    the pictures it talks about, and short sequences of video over music between passages to
+    carry the story from one place to the next. `media` gives each file's duration, for
+    cutaways to clips that offered no steady stretch of their own."""
+    media = media or {}
+    target = float(settings["target_minutes"]) * 60 - cards_seconds(settings)
+    chosen: list[Candidate] = list(keep or [])
+    used: dict[int, list[tuple[float, float]]] = {}
+
+    def take(mid: int, a: float, b: float) -> None:
+        used.setdefault(mid, []).append((a - 0.5, b + 0.5))
+
+    def free(mid: int, a: float, b: float) -> bool:
+        return _spans_overlap(a, b, used.get(mid, [])) <= 0.0
+
+    for c in chosen:
+        take(c.media_id, c.src_in, c.src_out)
+        for cv in c.covers:
+            take(cv["media_id"], cv["src_in"], cv["src_out"])
+    broll = sorted((c for c in cands if c.role == "broll"), key=lambda c: -c.score)
+    by_media: dict[int, list[Candidate]] = {}
+    for c in broll:
+        by_media.setdefault(c.media_id, []).append(c)
+
+    def window(mid: int, length: float) -> tuple[float, float] | None:
+        """The best unused stretch of a clip, `length` long."""
+        for c in by_media.get(mid, []):
+            if c.seconds >= length - 0.5:
+                mid_t = (c.src_in + c.src_out) / 2
+                a, b = max(c.src_in, mid_t - length / 2), min(c.src_out, mid_t + length / 2)
+                if free(mid, a, b):
+                    return a, b
+        duration = media.get(mid, {}).get("duration") or 0.0
+        if not by_media.get(mid) and duration >= length + 1.0:
+            a = duration / 2 - length / 2
+            if free(mid, a, a + length):
+                return a, a + length
+        return None
+
+    talks: list[Candidate] = []
+    for p in passages:
+        if not free(p.media_id, p.src_in, p.src_out):
+            continue  # you already have this stretch in the film
+        c = Candidate(p.media_id, "talk", p.src_in, p.src_out, 1.0 + p.rating / 5, p.when, p.event_id, text=p.text)
+        take(c.media_id, c.src_in, c.src_out)
+        talks.append(c)
+        # Cutaways: first to the clips the script named, then, for a long passage, to whatever
+        # steady footage was filmed nearby, so a long explanation is not one unbroken shot.
+        slots = []
+        at = FIRST_COVER
+        while at + COVER_LEN <= c.seconds - 1.5:
+            slots.append(at)
+            at += COVER_LEN + COVER_GAP
+        sources = [m for m in p.show if m != p.media_id]
+        if c.seconds >= 20:
+            near = [b.media_id for b in broll if b.media_id != p.media_id and _seconds_apart(b.when, p.when) <= COVER_NEAR]
+            sources += [m for m in dict.fromkeys(near) if m not in sources][: max(0, len(slots) // 2 - len(sources))]
+        if not slots or not sources:
+            continue
+        # Spread the cutaways through the passage rather than bunching them at its start.
+        n = min(len(slots), len(sources))
+        step = len(slots) / n
+        for k, mid in enumerate(sources[:n]):
+            span = window(mid, COVER_LEN)
+            if span is None:
+                continue
+            take(mid, *span)
+            c.covers.append({"media_id": mid, "src_in": round(span[0], 3), "src_out": round(span[1], 3), "at": round(slots[int(k * step)], 3)})
+        c.covers.sort(key=lambda cv: cv["at"])
+
+    # Between passages: pictures over music, longer where the story moves on further.
+    spent = sum(c.seconds for c in chosen) + sum(c.seconds for c in talks)
+    spare = max(0.0, target - spent)
+    gaps = len(talks) + 1
+    weights = []
+    for i in range(gaps):
+        if i == 0:
+            weights.append(2.0)  # the opening sets the scene
+        elif i == gaps - 1:
+            weights.append(1.2)
+        else:
+            moved = _seconds_apart(talks[i - 1].when, talks[i].when)
+            weights.append(0.4 + min(1.6, moved / 1200))
+    total_w = sum(weights) or 1.0
+
+    def interlude(pool: list[Candidate], seconds: float, cap: float) -> list[Candidate]:
+        seconds = min(seconds, cap)
+        picked: list[Candidate] = []
+        for b in pool:
+            if seconds < 2.0:
+                break
+            want = min(b.seconds, 2.6 + 1.6 * min(1.0, b.score))
+            length = min(seconds, b.seconds) if seconds - want < 2.0 else want
+            mid_t = (b.src_in + b.src_out) / 2
+            a, e = mid_t - length / 2, mid_t + length / 2
+            if not free(b.media_id, a, e):
+                continue
+            take(b.media_id, a, e)
+            picked.append(Candidate(b.media_id, "broll", a, e, b.score, b.when, b.event_id))
+            seconds -= length
+        return sorted(picked, key=lambda c: (c.when, c.media_id, c.src_in))
+
+    seq: list[Candidate] = []
+    for i in range(gaps):
+        room = spare * weights[i] / total_w
+        if i == 0:
+            first = talks[0].when if talks else None
+            pool = [b for b in broll if first is None or b.when <= first or _seconds_apart(b.when, first) <= 600]
+        elif i == gaps - 1:
+            pool = [b for b in broll if b.when >= talks[-1].when or _seconds_apart(b.when, talks[-1].when) <= 600]
+        else:
+            a, z = talks[i - 1].when, talks[i].when
+            if z >= a:
+                pool = [b for b in broll if a <= b.when <= z or min(_seconds_apart(b.when, a), _seconds_apart(b.when, z)) <= 120]
+            else:  # the script went back in time: show where the next passage happens
+                pool = [b for b in broll if _seconds_apart(b.when, z) <= 1200]
+        seq.extend(interlude(pool, room, 30.0 if i == 0 else 20.0))
+        if i < len(talks):
+            seq.append(talks[i])
+
+    # The film plays in the script's order: each shot sorts as if taken just after the one before.
+    from datetime import datetime, timedelta
+
+    last = None
+    for c in seq:
+        t = datetime.fromisoformat(c.when)
+        if last is not None and t <= last:
+            t = last + timedelta(milliseconds=1)
+        c.order_at = t.isoformat(timespec="microseconds")
+        last = t
+    chosen.extend(seq)
+    chosen.sort(key=order_key)
+    return chosen
+
+
 def order_key(c) -> tuple:
     """Film order: the shot you chose to open with, then everything by date, then the one you chose to close with."""
     anchor = c.anchor if isinstance(c, Candidate) else c["anchor"]
@@ -386,10 +538,22 @@ def order_key(c) -> tuple:
 def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
     con.execute("DELETE FROM edit_items")
     con.executemany(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at) for i, c in enumerate(items)],
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at,
+          json.dumps(c.covers) if c.covers else None) for i, c in enumerate(items)],
     )
     con.commit()
+
+
+def covers_of(row) -> list[dict]:
+    """A saved shot's cutaways, kept within the shot."""
+    try:
+        covers = json.loads(row["covers"] or "[]")
+    except (ValueError, IndexError, KeyError):
+        return []
+    length = row["src_out"] - row["src_in"]
+    return [c for c in covers if 0 <= c["at"] < length - 0.2]
 
 
 def load(con: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -405,16 +569,26 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
     """Plan the film afresh, keeping every item you adjusted by hand."""
     kept = [
         Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
-                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"])
+                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r))
         for r in load(con) if r["manual"]
     ]
-    from . import director  # here, not at the top: the director builds on this module
+    from . import director, script  # here, not at the top: they build on this module
 
     cands = candidates(con, root)
     g = director.guidance(con)
     if g:
         cands = director.apply(cands, g)
-    items = plan(cands, settings, keep=kept, event_weights=g["weights"] if g and g["weights"] else None)
+    written = script.load(con) if settings.get("telling") == "story" else None
+    if written and written["passages"]:
+        rejected = {r["media_id"]: [] for r in con.execute("SELECT media_id FROM edit_rejects")}
+        for r in con.execute("SELECT media_id, src_in, src_out FROM edit_rejects"):
+            rejected[r["media_id"]].append((r["src_in"], r["src_out"]))
+        passages = [p for p in written["passages"]
+                    if _spans_overlap(p.src_in, p.src_out, rejected.get(p.media_id, [])) < 0.5 * p.seconds]
+        durations = {r["id"]: {"duration": r["duration"]} for r in con.execute(f"SELECT id, duration FROM media m WHERE kind = 'video' AND {db.ACTIVE} AND (choice IS NULL OR choice != 'exclude')")}
+        items = plan_story(passages, cands, settings, keep=kept, media=durations)
+    else:
+        items = plan(cands, settings, keep=kept, event_weights=g["weights"] if g and g["weights"] else None)
     save(con, items)
     return items
 

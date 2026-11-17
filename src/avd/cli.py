@@ -350,6 +350,10 @@ def export(project: ProjectOpt = None):
 
 DIRECT_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.72),
                  ("read", "Reading each event", 0.21), ("year", "Weighing up the year", 0.02), ("build", "Building the film", 0.02)]
+# A film told through what people say also has its script written, from every line spoken.
+STORY_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.55),
+                ("read", "Reading each event", 0.08), ("year", "Weighing up the year", 0.01),
+                ("script", "Writing the script", 0.31), ("build", "Building the film", 0.02)]
 
 
 @app.command()
@@ -359,9 +363,11 @@ def direct(project: ProjectOpt = None):
     import json
     import time
 
-    from . import director, edit, voices
+    from . import director, edit, script, voices
 
     proj = _open(project)
+    story = proj.settings.get("telling") == "story"
+    stages = STORY_STAGES if story else DIRECT_STAGES
     keepawake.hold()
     out_dir = proj.root / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,20 +380,20 @@ def direct(project: ProjectOpt = None):
         if now - st["last"] < 0.5 and not extra:
             return
         st["last"] = now
-        before = sum(share for key, _, share in DIRECT_STAGES if key in st["done"])
-        share = next(share for key, _, share in DIRECT_STAGES if key == st["stage"])
+        before = sum(share for key, _, share in stages if key in st["done"])
+        share = next(share for key, _, share in stages if key == st["stage"])
         eta = (now - st["since"]) * (1 - part) / part if 0.04 < part < 1 and now - st["since"] > 5 else None
         status.write_text(json.dumps({
             "fraction": before + share * part, "message": message, "running": True, "stage": st["stage"],
             "stages": [{"key": key, "label": label, "state": "done" if key in st["done"] else "now" if key == st["stage"] else "todo"}
-                       for key, label, _ in DIRECT_STAGES],
+                       for key, label, _ in stages],
             "eta_seconds": eta, "elapsed": now - st["started"], "notes": st["notes"][-80:], **extra}), encoding="utf-8")
 
     def enter(stage: str) -> None:
         if st["stage"] != stage:
             st["done"].append(st["stage"])
         st["stage"], st["since"] = stage, time.time()
-        write(0.0, next(label for key, label, _ in DIRECT_STAGES if key == stage), entered=stage)
+        write(0.0, next(label for key, label, _ in stages if key == stage), entered=stage)
 
     def note(text: str) -> None:
         st["notes"].append(text)
@@ -419,6 +425,14 @@ def direct(project: ProjectOpt = None):
         if d["problem"]:
             note(d["problem"])
         proj.settings["story"] = d["story"]
+        written = None
+        if story:
+            enter("script")
+            written = script.write(con, proj.settings, director._brief(proj.settings, con), write, note)
+            if written["problem"]:
+                note(written["problem"])
+            if written["outline"]:
+                proj.settings["story"] = written["outline"]
         proj.save()
         enter("build")
         edit.build(con, proj.root, proj.settings)
@@ -436,9 +450,10 @@ def direct(project: ProjectOpt = None):
     st["done"].append("build")
     status.write_text(json.dumps({
         "fraction": 1.0, "message": "Done", "done": True, "running": False, "elapsed": time.time() - st["started"],
-        "stages": [{"key": key, "label": label, "state": "done"} for key, label, _ in DIRECT_STAGES], "notes": st["notes"][-80:],
+        "stages": [{"key": key, "label": label, "state": "done"} for key, label, _ in stages], "notes": st["notes"][-80:],
         "summary": {"minutes": s["seconds"] / 60, "shots": s["items"], "headline": d["headline"], "left_out": d["left_out"],
-                    "events": d["events"], "story": d["story"]}}), encoding="utf-8")
+                    "events": d["events"], "story": proj.settings["story"],
+                    "passages": len(written["passages"]) if written else None}}), encoding="utf-8")
     console.print(f"Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
 
 

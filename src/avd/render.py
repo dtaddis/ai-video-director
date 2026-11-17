@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable
@@ -36,6 +36,10 @@ class Shot:
     fade_in: int = 0  # frames fading up from black
     fade_out: int = 0  # frames fading down to black
     xfade: int = 0  # frames this shot overlaps the one before it in a cross-fade
+    # Cutaways: other pictures shown while this shot's sound carries on. Each has the source's
+    # path, kind, media_id, width, height, fps, media_duration, src_in, and `at` / `frames`
+    # (where in this shot it starts, and for how long, in frames).
+    covers: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- output choices
@@ -112,10 +116,25 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
         n = round(float(proj.settings["start_card_seconds"]) * fps)
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "start", size)), 0.0, n, at))
         at += n
+    cover_media = {}
+    wanted = {cv["media_id"] for r in rows for cv in edit.covers_of(r)}
+    if wanted:
+        marks = ", ".join("?" * len(wanted))
+        cover_media = {m["id"]: m for m in con.execute(f"SELECT * FROM media WHERE id IN ({marks})", tuple(wanted))}
     for r in rows:
         n = max(1, round((r["src_out"] - r["src_in"]) * fps))
+        covers = []
+        for cv in edit.covers_of(r):
+            m = cover_media.get(cv["media_id"])
+            start = round(cv["at"] * fps)
+            length = min(round((cv["src_out"] - cv["src_in"]) * fps), n - start)
+            if m is None or length < fps // 2:
+                continue
+            covers.append({"path": m["path"], "kind": m["kind"], "media_id": m["id"], "width": m["width"], "height": m["height"],
+                           "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length})
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
-                          r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"]))
+                          r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"],
+                          covers=covers))
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
@@ -396,6 +415,32 @@ def photo_frames(path: str, count: int, size: tuple[int, int], zoom_in: bool = T
         yield frame
 
 
+def shot_frames(s: Shot, fps: int, size: tuple[int, int], zoom_in: bool = True):
+    """Every frame of a shot: its own pictures, giving way to its cutaways where it has them."""
+    if s.kind != "video":
+        return photo_frames(s.path, s.frames, size, zoom_in=zoom_in, fade=fps if s.kind == "card" else 0)
+    if not s.covers:
+        return video_frames(s.path, s.src_in, s.frames, fps, size)
+
+    def frames():
+        k = 0
+        for cv in sorted(s.covers, key=lambda c: c["at"]):
+            start, length = max(cv["at"], k), min(cv["frames"], s.frames - max(cv["at"], k))
+            if length <= 0:
+                continue
+            if start > k:
+                yield from video_frames(s.path, s.src_in + k / fps, start - k, fps, size)
+            if cv["kind"] == "video":
+                yield from video_frames(cv["path"], cv["src_in"], length, fps, size)
+            else:
+                yield from photo_frames(cv["path"], length, size, zoom_in=zoom_in)
+            k = start + length
+        if k < s.frames:
+            yield from video_frames(s.path, s.src_in + k / fps, s.frames - k, fps, size)
+
+    return frames()
+
+
 # ---------------------------------------------------------------- render
 
 def render(con: sqlite3.Connection, proj: Project, out: Path, size: tuple[int, int] | None = None,
@@ -412,7 +457,7 @@ def render(con: sqlite3.Connection, proj: Project, out: Path, size: tuple[int, i
     shots, total = timeline(con, proj, out.parent, size)
     if not shots:
         raise ValueError("There is no edit yet. Build one first.")
-    unreadable = drives.summarise([s.path for s in shots if s.kind != "card"])
+    unreadable = drives.summarise([s.path for s in shots if s.kind != "card"] + [cv["path"] for s in shots for cv in s.covers])
     if unreadable:
         raise FileNotFoundError(unreadable)
     if max_seconds:
@@ -463,10 +508,7 @@ def render(con: sqlite3.Connection, proj: Project, out: Path, size: tuple[int, i
 
         held: list[np.ndarray] = []  # the end of the last shot, kept back to cross-fade into this one
         for i, s in enumerate(shots):
-            if s.kind == "video":
-                frames = video_frames(s.path, s.src_in, s.frames, fps, size)
-            else:
-                frames = photo_frames(s.path, s.frames, size, zoom_in=i % 2 == 0, fade=fps if s.kind == "card" else 0)
+            frames = shot_frames(s, fps, size, zoom_in=i % 2 == 0)
             keep_back = shots[i + 1].xfade if i + 1 < len(shots) else 0
             incoming, held = held, []
             last = np.zeros((size[1], size[0], 3), dtype=np.uint8)

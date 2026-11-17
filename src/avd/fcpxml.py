@@ -117,6 +117,21 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
         else:
             clip = ET.SubElement(spine, "video", ref=aid, offset=offset, name=Path(s.path).name, start="0s", duration=duration)
             clip_start = "0s"
+        # Cutaways sit above the shot (lane 1), pictures only, while its sound carries on beneath.
+        for cv in s.covers:
+            c = Shot(cv["kind"], "broll", cv["path"], cv["src_in"], cv["frames"], 0, False, cv["fps"], cv["media_id"],
+                     cv["width"], cv["height"], cv["media_duration"])
+            caid, cfid, cframe = asset_for(c)
+            at = Fraction(clip_start[:-1]) if clip_start != "0s" else Fraction(0)
+            at += cv["at"] * frame
+            if c.kind == "video":
+                cstart = ft(round(cv["src_in"] / float(cframe)), cframe)
+                over = ET.SubElement(clip, "asset-clip", ref=caid, lane="1", offset=tc(at), name=Path(c.path).name, start=cstart,
+                                     duration=ft(cv["frames"], frame), format=cfid, tcFormat="NDF")
+                ET.SubElement(over, "adjust-volume", amount="-96dB")
+            else:
+                ET.SubElement(clip, "video", ref=caid, lane="1", offset=tc(at), name=Path(c.path).name, start="0s",
+                              duration=ft(cv["frames"], frame))
         if i == 0 and music_path is not None:
             # The music is attached beneath the first shot and runs under the whole film.
             ET.SubElement(resources, "asset", id="music", name=music_path.name, start="0s", duration=ft(total, frame),

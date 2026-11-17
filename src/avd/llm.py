@@ -52,6 +52,19 @@ def endpoint(settings: dict, purpose: str) -> Endpoint:
     return Endpoint(url, settings["planner_model"], key, allow_images=False)
 
 
+def local_models(settings: dict) -> list[dict]:
+    """The models installed in the local Ollama, largest first, as [{name, gb}]; empty if it is not running."""
+    import urllib.request
+
+    url = (settings.get("llm_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            tags = json.loads(r.read().decode()).get("models", [])
+    except (OSError, ValueError):
+        return []
+    return sorted(({"name": m["name"], "gb": round(m.get("size", 0) / 1e9, 1)} for m in tags), key=lambda m: -m["gb"])
+
+
 def _post(url: str, body: dict, api_key: str | None, timeout: float) -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:

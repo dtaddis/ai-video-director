@@ -30,9 +30,9 @@ def client(tmp_path: Path):
     # Three face groups, as analysis would leave them.
     rng = np.random.default_rng(1)
     for person, centre in enumerate(rng.normal(size=(3, 128))):
-        for _ in range(4):
-            con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, embedding) VALUES (?, 0, .4, .3, .2, .3, .9, 90, ?)",
-                        (person + 1, (centre + 0.3 * rng.normal(size=128)).astype(np.float32).tobytes()))
+        for k in range(4):  # seen four times, at different moments (one person is never twice in a frame)
+            con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, embedding) VALUES (?, ?, .4, .3, .2, .3, .9, 90, ?)",
+                        (person + 1, 10.0 * k, (centre + 0.3 * rng.normal(size=128)).astype(np.float32).tobytes()))
     people.rebuild(con, proj.root, 0.42)
     con.close()
     return TestClient(create_app(tmp_path, proj))

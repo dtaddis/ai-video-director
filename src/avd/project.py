@@ -45,6 +45,8 @@ DEFAULT_SETTINGS = {
     "broll_gain_db": -20.0,  # how much of a clip's own sound is kept under music-led video
     # Transitions
     "event_fades": True,  # fade down and up around events that get a sequence
+    "telling": "highlights",  # highlights: music-led, the best moments | story: told through what people say
+    "story_share": 0.6,  # in a story, the share of the film that is people speaking
     "crossfades": "sometimes",  # never | sometimes | often: cross-fade between shots within an event
     # Title cards: off unless you turn them on. Empty text means the default message,
     # "Welcome to <project>" and "Thanks for watching <project>".

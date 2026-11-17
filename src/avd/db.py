@@ -151,6 +151,15 @@ CREATE TABLE IF NOT EXISTS moments_ai (
     rating INTEGER NOT NULL,
     PRIMARY KEY (media_id, role, src_in)
 );
+CREATE TABLE IF NOT EXISTS script_ai (
+    key TEXT PRIMARY KEY,            -- 'part:N' (passages found in one part), 'film' (the model's script), 'script' (the result)
+    digest TEXT,                     -- fingerprint of what it was shown, to avoid asking twice
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS face_labels (
+    face_id INTEGER PRIMARY KEY,     -- who you said a face is when you split a group of faces
+    label TEXT NOT NULL              -- a person's name, or '~N' for someone not yet named
+);
 CREATE INDEX IF NOT EXISTS idx_thumbs_media ON thumbs(media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
 CREATE INDEX IF NOT EXISTS idx_speech_media ON speech(media_id);
@@ -175,6 +184,7 @@ MIGRATIONS = [
     ("people", "is_main", "INTEGER DEFAULT 0"),
     ("people", "tier", "TEXT"),
     ("people", "hidden", "INTEGER DEFAULT 0"),
+    ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
 ]
 
 

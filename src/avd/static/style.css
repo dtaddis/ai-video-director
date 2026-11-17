@@ -234,3 +234,19 @@ button.big { font-size: 15px; padding: 8px 18px; }
 .tl-detail img { width: 200px; border-radius: 6px; flex: none; }
 .tl-detail .btns { display: flex; flex-wrap: wrap; gap: 6px; }
 button:disabled { opacity: .4; cursor: default; }
+.tl-clip .tl-cover { position: absolute; top: 0; height: 46px; background-size: cover; background-position: center; border: 1px solid rgba(255, 255, 255, .85); border-top: 0; box-sizing: border-box; pointer-events: none; }
+.tlp-screen .tlp-cover { z-index: 1; }
+.tl-coverrow { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
+.tl-coverrow img { width: 64px; height: 36px; object-fit: cover; border-radius: 3px; }
+ol.script { padding-left: 22px; margin: 8px 0 0; }
+ol.script li { margin: 8px 0; }
+ol.script li.chapter { list-style: none; margin: 16px 0 4px -22px; font-weight: 600; color: var(--accent); }
+ol.script li.gone { opacity: .55; }
+ol.script .quote { white-space: pre-wrap; margin: 4px 0; font-style: italic; }
+ol.script button { margin-top: 4px; }
+.facegrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; margin: 10px 0; }
+.facegrid label { position: relative; cursor: pointer; display: block; }
+.facegrid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; display: block; border: 3px solid transparent; box-sizing: border-box; }
+.facegrid input { position: absolute; left: 6px; top: 6px; }
+.facegrid input:checked + img { border-color: var(--bad); opacity: .8; }
+.facegrid .look { font-size: 10px; color: var(--dim); text-align: center; }

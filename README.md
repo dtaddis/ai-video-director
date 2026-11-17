@@ -20,6 +20,10 @@ across versions.
   are recognised and left out.
 - **Directing** – a planning model reads those notes with the transcripts, your description of your family, the mood
   you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
+- **Story films** – for a tour, a documentary or a vlog, choose *A story told through what is said*. The planning
+  model reads every line spoken, with its exact time, picks whole passages (an explanation from its first word to its
+  last), and writes them into a script with an outline and chapters. Long passages cut away to the pictures being
+  talked about while the words carry on; pictures over music carry the film from one place to the next.
 - **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Speech
   is brought up to a steady level and the music dips well under it. Events fade in and out; shots within an event
   sometimes cross-fade.
@@ -45,12 +49,16 @@ It opens in your browser and is served only to this computer.
 - **Library** – thousands of photos and videos by date or folder; hover a video to scrub through it; search file names,
   spoken words and descriptions. Mark anything *Must use* or *Don't use*, or put it straight into the film.
 - **People** – name people, merge the same person's different looks, and rank them: ★ Star, ✦ Co-star,
-  ● Plot character, ○ Extra. The film favours moments with the highest-ranked people.
-- **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. Then
-  render, or export for Resolve.
+  ● Plot character, ○ Extra. The film favours moments with the highest-ranked people. Two people seen in the same
+  frame are never grouped together; if a card still holds two look-alikes, *check faces* shows its faces so you can
+  tick the ones that are someone else and split them off, and the split is remembered.
+- **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. A story
+  film shows its script: outline, chapters and each passage with what is said. Then render, or export for Resolve
+  (cutaways go on the track above, so the speaker's shot and sound stay underneath).
 - **Timeline** – the film left to right, with zoom. Press *Play* (or Space) to watch it with the music, and click the time
   ruler to jump. Drag a shot to slide it earlier or later, drag its ends to trim,
   click it to lock or remove it. *Rebuild* refills the film around your changes and never brings back what you removed.
+  Cutaways show as small pictures inside a shot; remove any you do not want.
 - **Photos** – photo highlights: the best few photos of each day, week, month or year (five a month makes a calendar).
 
 Keyboard in the library: arrows move, Enter opens, `M` must use, `X` don't use, `I` / `O` mark the part to use.

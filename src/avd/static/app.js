@@ -645,6 +645,13 @@ function renderPeople() {
   S.picked = S.picked || new Set();
   for (const id of [...S.picked]) if (!S.people.some(p => p.id === id)) S.picked.delete(id);
   const names = [...new Set(S.people.map(p => p.name).filter(Boolean))].sort();
+  const checking = S.checking && S.people.find(p => p.id === S.checking);
+  if (checking) {
+    page.append(h('datalist', { id: 'names' }, ...names.map(n => h('option', { value: n }))));
+    renderFaceCheck(page, checking, names);
+    return;
+  }
+  S.checking = null;
   const hiddenCount = S.people.filter(p => p.hidden).length;
   // Someone seen in only a handful of files is usually a passer-by: kept out of the way until asked for.
   const minor = p => !p.name && !p.tier && p.n_media < 5;
@@ -658,6 +665,7 @@ function renderPeople() {
     h('h2', {}, 'People'),
     h('p', { class: 'hint' }, 'Name the people who matter and give each a rank; the film favours moments with the highest-ranked people in them. ',
       'The same person usually turns up several times: tick those cards and merge them, or simply give them the same name. ',
+      'If one card holds two people (caps and sunglasses make faces look alike), use "check faces" on it to split them. ',
       'Hide anyone you never want considered.'),
     h('div', { class: 'legend' }, ...TIERS.map(t => h('span', { title: t.hint }, h('b', { class: `tier ${t.key}` }, t.icon), ` ${t.label}`))),
     h('div', { class: 'toolbar' }, mergeBtn,
@@ -690,10 +698,54 @@ function renderPeople() {
       h('div', { class: 'btns' },
         h('a', { onclick: () => { S.person = { label: p.name || `Person ${p.id}`, ids: new Set(p.ids) }; show('library'); } },
           `in ${num(p.n_media)} ${p.n_media === 1 ? 'file' : 'files'}`),
-        h('a', { onclick: () => editPerson(p.id, { hidden: !p.hidden }) }, p.hidden ? 'unhide' : 'hide'))));
+        h('a', { onclick: () => editPerson(p.id, { hidden: !p.hidden }) }, p.hidden ? 'unhide' : 'hide'),
+        h('a', { title: 'See this person\'s faces and split off any that are someone else', onclick: () => { S.checking = p.id; redrawPeople(); } }, 'check faces'))));
   }
   page.append(grid);
   renderVoices(page, names);
+}
+
+// One person's faces, to split off any that are someone else. People in caps and sunglasses
+// look alike to the face model, so a group can hold two people; saying so once is remembered.
+async function renderFaceCheck(page, p, names) {
+  const back = () => { S.checking = null; redrawPeople(); };
+  page.append(h('div', { class: 'toolbar' }, h('button', { onclick: back }, '← All people'), h('h2', { style: 'margin:0' }, `Faces of ${personLabel(p)}`)));
+  const body = h('div', {}, h('p', { class: 'dim' }, 'Loading faces…'));
+  page.append(body);
+  let data;
+  try { data = await api(`/api/people/${p.id}/faces`); } catch (err) { body.replaceChildren(h('p', {}, err.message)); return; }
+  if (S.view !== 'people' || S.checking !== p.id) return;
+  const ticked = new Set();
+  const nameIn = h('input', { type: 'text', list: 'names', placeholder: 'Who are they? (leave empty if unsure)', style: 'width:280px', 'aria-label': 'Who the ticked faces are' });
+  const go = h('button', { class: 'primary', disabled: true, onclick: async () => {
+    go.disabled = true;
+    go.textContent = 'Regrouping faces…';
+    const keep = data.faces.map(f => f.id).filter(id => !ticked.has(id));
+    try {
+      setPeople((await api('/api/people/split', { person_id: p.id, move: [...ticked], keep, name: nameIn.value.trim() || null })).people);
+    } catch (err) { toast(err.message); go.disabled = false; go.textContent = 'Split them off'; return; }
+    toast('Split. Every face like the ones you ticked has moved with them, and the two will be kept apart from now on.');
+    back();
+  } }, 'Split them off');
+  const count = h('span', { class: 'dim' }, 'Tick the faces that are someone else.');
+  const grid = h('div', { class: 'facegrid' });
+  const lookNo = new Map(data.looks.map((l, k) => [l.id, k + 1]));
+  for (const f of data.faces) {
+    grid.append(h('label', { title: `At ${fmtClock(f.t)} in its file` },
+      h('input', { type: 'checkbox', 'aria-label': 'This face is someone else', onchange: e => {
+        if (e.target.checked) ticked.add(f.id); else ticked.delete(f.id);
+        go.disabled = !ticked.size;
+        count.textContent = ticked.size ? `${ticked.size} ticked as someone else` : 'Tick the faces that are someone else.';
+      } }),
+      h('img', { src: `/api/face/${f.id}`, alt: '', loading: 'lazy' }),
+      data.looks.length > 1 ? h('div', { class: 'look' }, `look ${lookNo.get(f.look)}`) : null));
+  }
+  body.replaceChildren(
+    h('p', { class: 'hint' }, `${num(data.faces.length)} of ${personLabel(p)}'s faces, one from each recording first. `,
+      'Tick any that are someone else, say who they are if you know, and split them off. ',
+      'Their other faces follow them, and the two are never grouped together again.'),
+    h('div', { class: 'toolbar' }, go, nameIn, count),
+    grid);
 }
 
 // Voices: groups of speech that sound like one person. Naming one labels everything it says.
@@ -966,16 +1018,29 @@ function renderSetup() {
       h('label', { class: 'field' }, 'Desired length',
         h('span', {}, h('input', { type: 'number', min: 1, max: 120, step: 1, value: set.target_minutes, style: 'width:80px', 'aria-label': 'Desired length in minutes',
           onchange: e => save({ target_minutes: +e.target.value }) }), ' minutes')),
-      h('label', { class: 'field' }, 'Photos and video',
-        h('span', {}, 'About ', h('input', { type: 'number', min: 0, max: 60, step: 1, value: Math.round(set.photo_share * 100), style: 'width:70px', 'aria-label': 'Share of the film given to photos, per cent',
-          onchange: e => save({ photo_share: Math.max(0, Math.min(60, +e.target.value || 0)) / 100 }) }), ' % of the film is photos; the rest is video')),
+      h('label', { class: 'field' }, 'How the film is told',
+        h('select', { 'aria-label': 'How the film is told', style: 'max-width:420px',
+          onchange: e => save({ telling: e.target.value }).then(() => show('setup')) },
+          h('option', { value: 'highlights', selected: set.telling !== 'story' }, 'Highlights: the best moments, set to music'),
+          h('option', { value: 'story', selected: set.telling === 'story' }, 'A story told through what is said (documentary, tour, vlog)'))),
+      set.telling === 'story'
+        ? h('label', { class: 'field' }, 'Speech and pictures',
+          h('span', {}, 'About ', h('input', { type: 'number', min: 20, max: 90, step: 5, value: Math.round((set.story_share || 0.6) * 100), style: 'width:70px', 'aria-label': 'Share of the film that is people speaking, per cent',
+            onchange: e => save({ story_share: Math.max(20, Math.min(90, +e.target.value || 60)) / 100 }) }), ' % of the film is people speaking; pictures over music carry the rest'))
+        : h('label', { class: 'field' }, 'Photos and video',
+          h('span', {}, 'About ', h('input', { type: 'number', min: 0, max: 60, step: 1, value: Math.round(set.photo_share * 100), style: 'width:70px', 'aria-label': 'Share of the film given to photos, per cent',
+            onchange: e => save({ photo_share: Math.max(0, Math.min(60, +e.target.value || 0)) / 100 }) }), ' % of the film is photos; the rest is video')),
+      set.telling === 'story' ? h('p', { class: 'dim small', style: 'margin-top:-4px' },
+        'The planning model reads every line that was said, with its exact time, picks whole passages (an explanation from its start to its end), and writes them into a script. ',
+        'Long passages cut away to the pictures being talked about while the words carry on.') : null,
       h('div', { class: 'field' }, h('span', {}, 'Mood'), moodInput),
       moodChips,
       h('label', { class: 'field', style: 'margin-top:14px' }, 'About your family, and what matters in this film',
         h('textarea', { rows: 4, value: set.brief || '', 'aria-label': 'About your family and what matters',
           placeholder: 'For example: We are a family of four: Mum, Dad, and two daughters aged 7 and 3. The film is for the grandparents at Christmas. Birthdays, holidays and school events matter most, and we love the funny things the girls say.',
           onchange: e => save({ brief: e.target.value }) })),
-      h('p', { class: 'dim small', style: 'margin-bottom:0' }, 'The mood and your notes are read by the planning model each time it directs the film. Rank the people who matter in the People tab.')),
+      h('p', { class: 'dim small' }, 'The mood and your notes are read by the planning model each time it directs the film. Rank the people who matter in the People tab.'),
+      plannerPicker(set, save)),
     h('div', { class: 'card' }, h('h2', {}, 'The finished file'),
       h('div', { class: 'grid2' },
         field('Resolution', pick('resolution', opts.resolutions, { '4k': '4K (2160p)' })),
@@ -1097,6 +1162,43 @@ async function renderFilm() {
   pollSmart();
 }
 
+// Which installed model plans the film. Bigger models judge better and take longer.
+function plannerPicker(set, save) {
+  const select = h('select', { 'aria-label': 'Planning model', style: 'max-width:420px', onchange: e => save({ planner_model: e.target.value }) },
+    h('option', { value: set.planner_model, selected: true }, set.planner_model));
+  api('/api/models').then(({ models }) => {
+    if (!models.length) return;
+    const names = models.map(m => m.name);
+    if (!names.includes(set.planner_model)) models.unshift({ name: set.planner_model, gb: null });
+    select.replaceChildren(...models.map(m => h('option', { value: m.name, selected: m.name === set.planner_model },
+      m.gb ? `${m.name} (${m.gb} GB)` : m.name)));
+  }).catch(() => {});
+  return h('label', { class: 'field', style: 'margin-bottom:0' }, 'Planning model', select,
+    h('span', { class: 'dim small' }, 'Reads the descriptions and what was said, and directs the film. A larger model (qwen3:30b, for example) makes better choices if your computer has the memory; it runs on this computer either way.'));
+}
+
+// The script of a film told through what is said: its outline, chapters and passages in order.
+function scriptCard(sc) {
+  const chapterAt = new Map((sc.chapters || []).filter(c => c.item).map(c => [c.item, c.title]));
+  const list = h('ol', { class: 'script' });
+  for (const p of sc.passages) {
+    const title = p.item && chapterAt.get(p.item);
+    if (title) list.append(h('li', { class: 'chapter' }, title));
+    const item = p.item && F.data.items.find(i => i.id === p.item);
+    list.append(h('li', { class: item ? '' : 'gone' },
+      h('div', {}, h('b', {}, p.topic || 'Passage'), h('span', { class: 'dim small' }, ` · ${fmtSecs(p.seconds)}${item ? '' : ' · no longer in the film'}`)),
+      h('div', { class: 'small' }, p.summary),
+      h('details', {}, h('summary', { class: 'dim small' }, 'What is said'), h('div', { class: 'small quote' }, `“${p.text}”`)),
+      item ? h('button', { class: 'small', onclick: () => openTrim(item) }, 'Open') : null));
+  }
+  return h('div', { class: 'card' }, h('h2', {}, 'The script'),
+    sc.outline ? h('p', {}, sc.outline) : null,
+    sc.problem ? h('p', { class: 'small', style: 'color:var(--bad)' }, sc.problem) : null,
+    h('p', { class: 'dim small' }, `${sc.passages.length} passages, ${fmtDur(sc.passages.reduce((s, p) => s + p.seconds, 0))} of speech, chosen by ${sc.model || 'the planning model'}. `,
+      'Take a passage out on the Timeline and it is not used again when you rebuild.'),
+    list);
+}
+
 function drawFilm(page) {
   const { items, stats, settings, music } = F.data;
   page.replaceChildren();
@@ -1119,19 +1221,24 @@ function drawFilm(page) {
     h('div', { class: 'card' }, h('h2', {}, 'Watch and export'),
       music ? null : h('p', { class: 'dim small', style: 'margin-top:0' }, 'No music has been added yet, so the film will only have the sound of the clips. Add tracks in the Project tab.'),
       h('div', { id: 'renderBox' }), h('div', { id: 'exportInfo', class: 'dim small', style: 'margin-top:8px' })));
-  // Chapters: the events the director named where it has, months otherwise.
+  const sc = F.data.script;
+  if (sc && sc.passages.length) page.append(scriptCard(sc));
+  // Chapters: the script's where there is one, else the events the director named, else months.
   const events = F.data.events || {};
   const directed = items.some(i => events[i.event_id]);
+  const chapterAt = new Map(((sc && sc.chapters) || []).filter(c => c.item).map(c => [c.item, c.title]));
   const months = new Map();
+  let chapter = 'Opening';
   for (const item of items) {
-    const m = directed ? `e${item.event_id}` : item.when.slice(0, 7);
+    if (chapterAt.has(item.id)) chapter = chapterAt.get(item.id);
+    const m = chapterAt.size ? `c:${chapter}` : directed ? `e${item.event_id}` : item.when.slice(0, 7);
     if (!months.has(m)) months.set(m, []);
     months.get(m).push(item);
   }
   for (const [m, list] of months) {
     const seconds = list.reduce((sum, i) => sum + i.src_out - i.src_in, 0);
-    const ev = directed ? events[list[0].event_id] : null;
-    const heading = directed ? `${fmtDay(list[0].when.slice(0, 10))}${ev ? ` · ${ev.title}` : ''}` : fmtMonth(m);
+    const ev = directed && !chapterAt.size ? events[list[0].event_id] : null;
+    const heading = chapterAt.size ? m.slice(2) : directed ? `${fmtDay(list[0].when.slice(0, 10))}${ev ? ` · ${ev.title}` : ''}` : fmtMonth(m);
     const grid = h('div', { class: 'cgrid film' });
     for (const item of list) {
       const placed = item.anchor === 'start' ? 'Opens the film' : item.anchor === 'end' ? 'Closes the film' : item.manual ? 'Locked' : null;
@@ -1414,11 +1521,14 @@ function tlpMonitor() {
     return v;
   };
   TLP.vids = [player(), player()];
+  // Cutaways: pictures shown over a shot while its own sound carries on.
+  TLP.cover = h('video', { class: 'tlp-cover', preload: 'auto', playsInline: true, muted: true });
+  TLP.cover.muted = true;
   TLP.img = h('img', { alt: '', onerror: async () => {
     if (TLP.img.getAttribute('src') && !TLP.cur) TLP.note.textContent = await whyNoFile(TLP.img.src);
   } });
   TLP.note = h('div', { class: 'tlp-note' });
-  TLP.screen = h('div', { class: 'tlp-screen' }, ...TLP.vids, TLP.img, TLP.note);
+  TLP.screen = h('div', { class: 'tlp-screen' }, ...TLP.vids, TLP.img, TLP.cover, TLP.note);
   TLP.music = new Audio();
   TLP.music.addEventListener('ended', () => { if (TLP.tracks && TLP.tracks.length) tlpTrack((TLP.track + 1) % TLP.tracks.length, 0); });
   TLP.btn = h('button', { class: 'primary', title: 'Shortcut: Space', onclick: () => (TLP.playing ? tlpPause() : tlpPlay()) }, '▶ Play');
@@ -1536,6 +1646,25 @@ function tlpPaint() {
   }
 }
 
+// Show the cutaway that covers this moment of the current shot, if there is one.
+function tlpCover(off) {
+  const it = TLP.items[TLP.i];
+  const cv = it && (it.covers || []).find(c => off >= c.at && off < c.at + c.src_out - c.src_in);
+  const el = TLP.cover;
+  if (!cv) {
+    if (el.classList.contains('on')) { el.classList.remove('on'); el.pause(); }
+    return;
+  }
+  const src = `/file/${cv.media_id}`, want = cv.src_in + off - cv.at;
+  if (el.getAttribute('src') !== src) {
+    el.src = src;
+    el.addEventListener('loadedmetadata', () => { el.currentTime = cv.src_in + (TLP.t - TLP.starts[TLP.i]) - cv.at; }, { once: true });
+  } else if (el.readyState >= 1 && Math.abs(el.currentTime - want) > 0.4) el.currentTime = want;
+  el.classList.add('on');
+  if (TLP.playing && el.paused) el.play().catch(() => {});
+  if (!TLP.playing && !el.paused) el.pause();
+}
+
 function tlpTick() {
   if (!TLP.playing) return;
   if (!document.body.contains(TLP.root)) { tlpPause(); return; }
@@ -1543,6 +1672,7 @@ function tlpTick() {
   const v = TLP.cur;
   const off = v && !v.dataset.broken ? v.currentTime - it.src_in : (performance.now() - TLP.clock) / 1000;
   TLP.t = TLP.starts[TLP.i] + Math.max(0, Math.min(off, tlpDur(it)));
+  tlpCover(off);
   if (off >= tlpDur(it) - 0.02 || (v && v.ended)) {
     if (TLP.i + 1 >= TLP.items.length) { tlpPause(); TLP.t = TLP.total; tlpPaint(); return; }
     tlpShow(TLP.i + 1, 0);
@@ -1569,6 +1699,7 @@ function tlpPause() {
   clearInterval(TLP.raf);
   if (TLP.btn) TLP.btn.textContent = '▶ Play';
   for (const v of TLP.vids) v.pause();
+  if (TLP.cover) TLP.cover.pause();
   if (TLP.music) TLP.music.pause();
 }
 
@@ -1577,6 +1708,7 @@ function tlpSeek(t) {
   if (!TLP.items.length) return;
   const i = tlpShotAt(TLP.t);
   tlpShow(i, TLP.t - TLP.starts[i]);
+  tlpCover(TLP.t - TLP.starts[i]);
   if (TLP.playing) tlpMusicAt(TLP.t);
   tlpPaint();
 }
@@ -1615,7 +1747,7 @@ function drawTimeline(page) {
   for (const it of items) { starts.push(total); total += dur(it); }
   const size = (S.project.options && S.project.options.size) || [16, 9];
   TLP.screen.style.aspectRatio = `${size[0]} / ${size[1]}`;
-  const sig = items.map(it => `${it.id}:${it.src_in}:${it.src_out}`).join(',');
+  const sig = items.map(it => `${it.id}:${it.src_in}:${it.src_out}:${(it.covers || []).length}`).join(',');
   const changed = sig !== TLP.sig;
   Object.assign(TLP, { items, starts, total, sig });
   const pps = TL.pps;
@@ -1660,6 +1792,8 @@ function drawTimeline(page) {
       style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
       title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}` },
       h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
+      ...(it.covers || []).map(cv => h('b', { class: 'tl-cover', title: 'Cutaway: these pictures are shown while the words carry on',
+        style: `left:${x(cv.at)}px;width:${Math.max(2, x(cv.src_out - cv.src_in))}px;background-image:url("/api/quickthumb/${cv.media_id}")` })),
       h('span', { class: 'tl-tag' }, `${it.anchor === 'start' ? '⇤ ' : it.anchor === 'end' ? '⇥ ' : it.manual ? '🔒 ' : ''}${fmtSecs(dur(it))}`)));
   });
   const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks' },
@@ -1713,7 +1847,15 @@ function drawTimeline(page) {
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
           h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
           h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),
-          h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')))));
+          h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')),
+        (sel.covers || []).length ? h('div', { class: 'tl-covers' },
+          h('div', { class: 'dim small', style: 'margin:10px 0 4px' }, 'Cutaways: pictures shown while the words carry on'),
+          ...sel.covers.map((cv, k) => h('div', { class: 'tl-coverrow' },
+            h('img', { src: `/api/quickthumb/${cv.media_id}`, alt: '' }),
+            h('span', { class: 'small' }, `${fmtClock(cv.at)} into the shot, for ${fmtSecs(cv.src_out - cv.src_in)}`),
+            h('button', { class: 'small', onclick: () => { tlpSeek(starts[i] + cv.at); tlpPlay(); } }, '▶'),
+            h('button', { class: 'small', onclick: () => tlApply(api('/api/edit/covers', { id: sel.id, index: k })) }, 'Remove'))),
+          h('button', { class: 'small', style: 'margin-top:4px', onclick: () => tlApply(api('/api/edit/covers', { id: sel.id, index: null })) }, 'Show the speaker throughout')) : null)));
   }
 
   // Dragging: the middle of a shot slides it, either end trims it.

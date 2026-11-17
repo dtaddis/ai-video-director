@@ -16,7 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import archive, db, drives, edit, highlights, pipeline, render
+from . import archive, db, drives, edit, highlights, llm, pipeline, render
+from . import script as script_mod
 from . import events as events_mod
 from . import ingest as ingest_mod
 from . import people as people_mod
@@ -157,6 +158,21 @@ class Settings(BaseModel):
     speech_db: float | None = None
     event_fades: bool | None = None
     crossfades: str | None = None
+    telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
+    story_share: float | None = None  # in a story, the share of the film that is people speaking
+    planner_model: str | None = None
+
+
+class SplitRequest(BaseModel):
+    person_id: int
+    move: list[int]  # faces that are someone else
+    keep: list[int] = []  # faces you saw and left: they are this person
+    name: str | None = None  # who the others are; empty for someone not yet named
+
+
+class CoverRemove(BaseModel):
+    id: int
+    index: int | None = None  # which cutaway; None takes them all away
 
 
 SETTING_KEYS = tuple(Settings.model_fields)[1:]  # everything but the name, which lives on the project itself
@@ -682,6 +698,62 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         c.close()
         return out
 
+    @app.get("/api/people/{person_id}/faces")
+    def person_faces(person_id: int):
+        """A spread of this person's faces, to check the grouping and split off any that are someone else."""
+        c = con()
+        ids = same_person(c, person_id)
+        faces = people_mod.faces_of(c, ids)
+        looks = [{"id": r["id"], "exemplar": r["exemplar"], "n_faces": r["n_faces"]} for r in
+                 c.execute("SELECT * FROM people WHERE id IN ({}) ORDER BY n_faces DESC".format(",".join("?" * len(ids))), ids)]
+        c.close()
+        return {"faces": [{"id": f["id"], "media_id": f["media_id"], "t": f["t"], "look": f["person_id"]} for f in faces], "looks": looks}
+
+    @app.get("/api/face/{face_id}")
+    def face_image(face_id: int):
+        p = proj()
+        out = p.root / "cache" / "faces" / f"{face_id}.jpg"
+        if not out.exists():
+            c = con()
+            row = c.execute("SELECT * FROM faces WHERE id = ?", (face_id,)).fetchone()
+            data = people_mod.face_jpeg(c, p.root, row) if row else None
+            c.close()
+            if data is None:
+                raise HTTPException(404, "No picture of that face.")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+        return FileResponse(out, headers={"Cache-Control": "max-age=3600"})
+
+    @app.post("/api/people/split")
+    def split_person(body: SplitRequest):
+        """Some of a person's faces are someone else. The ticked faces become that person (an
+        existing name, a new name, or someone unnamed); the rest stay. Both are remembered."""
+        p = proj()
+        if not body.move:
+            raise HTTPException(400, "Tick the faces that are someone else.")
+        c = con()
+        try:
+            ids = same_person(c, body.person_id)
+            marks = ",".join("?" * len(ids))
+            mine = {r["id"] for r in c.execute(f"SELECT id FROM faces WHERE person_id IN ({marks})", ids)}
+            move = [f for f in body.move if f in mine]
+            keep = [f for f in body.keep if f in mine and f not in move]
+            if not move:
+                raise HTTPException(400, "None of the ticked faces belong to this person any more. Reload the page.")
+            current = c.execute(f"SELECT name FROM people WHERE id IN ({marks}) AND name IS NOT NULL", ids).fetchone()
+            name = (body.name or "").strip()
+            if current and name == current["name"]:
+                raise HTTPException(400, "Give the other person a different name.")
+            keep_label = current["name"] if current else people_mod.new_label(c)
+            c.executemany("INSERT OR REPLACE INTO face_labels (face_id, label) VALUES (?, ?)", [(f, keep_label) for f in keep])
+            move_label = name or people_mod.new_label(c)  # read after the insert above, so it differs from keep_label
+            c.executemany("INSERT OR REPLACE INTO face_labels (face_id, label) VALUES (?, ?)", [(f, move_label) for f in move])
+            shutil.rmtree(p.root / "cache" / "people", ignore_errors=True)  # people are renumbered: their pictures are redone
+            people_mod.rebuild(c, p.root, float(p.settings["face_match"]))
+            return people_payload(c)
+        finally:
+            c.close()
+
     @app.post("/api/people/merge")
     def merge_people(body: MergeRequest):
         """Say that several face groups are one person. They take the name and the highest
@@ -710,6 +782,13 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             name = (fields["name"] or "").strip() or None
             if name:
                 joined = c.execute("SELECT tier, hidden FROM people WHERE name = ? AND id NOT IN ({})".format(",".join("?" * len(ids))), [name, *ids]).fetchall()
+                # Faces you sorted when splitting a group follow the person's new name.
+                marks = ",".join("?" * len(ids))
+                old = c.execute(f"SELECT name FROM people WHERE id IN ({marks}) AND name IS NOT NULL", ids).fetchone()
+                if old:
+                    c.execute("UPDATE face_labels SET label = ? WHERE label = ?", (name, old["name"]))
+                c.execute(f"UPDATE face_labels SET label = ? WHERE label LIKE '~%' AND face_id IN (SELECT id FROM faces WHERE person_id IN ({marks}))",
+                          [name, *ids])
                 set_people(c, ids, name=name)
                 if joined:  # joining an existing person: one rank and one visibility for all of them
                     everyone = same_person(c, person_id)
@@ -776,15 +855,28 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "id": r["id"], "media_id": r["media_id"], "role": r["role"], "kind": r["kind"], "src_in": r["src_in"], "src_out": r["src_out"],
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
-                "name": Path(r["path"]).name, "media_duration": r["media_duration"],
+                "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
             })
         p = proj()
         keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
         events = {}
         for e in c.execute("SELECT a.event_id, a.data, a.weight, e.t0 FROM events_ai a JOIN events e ON e.id = a.event_id"):
             events[e["event_id"]] = {**json.loads(e["data"]), "weight": e["weight"], "date": e["t0"][:10]}
+        written = None
+        if p.settings.get("telling") == "story":
+            s = script_mod.load(c)
+            if s:
+                # Tie each chapter and passage to the shot that plays it, where it is still in the film.
+                def item_for(pas) -> int | None:
+                    return next((it["id"] for it in items if it["media_id"] == pas.media_id and it["role"] == "talk"
+                                 and min(it["src_out"], pas.src_out) - max(it["src_in"], pas.src_in) > 0.5 * pas.seconds), None)
+                by_id = {pas.id: pas for pas in s["passages"]}
+                written = {"outline": s["outline"], "model": s.get("model"), "problem": s.get("problem"),
+                           "chapters": [{"title": ch["title"], "item": item_for(by_id[ch["at"]])} for ch in s["chapters"] if ch["at"] in by_id],
+                           "passages": [{"topic": pas.topic, "summary": pas.summary, "text": pas.text, "seconds": pas.seconds,
+                                         "rating": pas.rating, "when": pas.when, "item": item_for(pas)} for pas in s["passages"]]}
         return {"items": items, "stats": edit.stats(rows), "settings": {k: p.settings[k] for k in keys}, "music": len(p.music),
-                "events": events}
+                "events": events, "script": written}
 
     @app.get("/api/edit")
     def get_edit():
@@ -816,7 +908,32 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         a, b = max(0.0, body.src_in), min(limit or body.src_out, body.src_out)
         if b - a < 0.5:
             raise HTTPException(400, "A shot needs to last at least half a second.")
-        c.execute("UPDATE edit_items SET src_in = ?, src_out = ?, manual = 1 WHERE id = ?", (a, b, body.id))
+        # Cutaways stay with the words they cover when the start moves.
+        shift = row["src_in"] - a
+        covers = [{**cv, "at": round(cv["at"] + shift, 3)} for cv in json.loads(row["covers"] or "[]")]
+        covers = [cv for cv in covers if 0 <= cv["at"] < b - a - 0.5]
+        c.execute("UPDATE edit_items SET src_in = ?, src_out = ?, manual = 1, covers = ? WHERE id = ?",
+                  (a, b, json.dumps(covers) if covers else None, body.id))
+        c.commit()
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.get("/api/models")
+    def models():
+        """The planning models this computer has, for choosing one."""
+        return {"models": llm.local_models(proj().settings), "current": proj().settings["planner_model"]}
+
+    @app.post("/api/edit/covers")
+    def edit_covers(body: CoverRemove):
+        """Take away one of a shot's cutaways (by position), or all of them, so its own picture shows."""
+        c = con()
+        row = c.execute("SELECT covers FROM edit_items WHERE id = ?", (body.id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        covers = json.loads(row["covers"] or "[]")
+        covers = [] if body.index is None else [cv for k, cv in enumerate(covers) if k != body.index]
+        c.execute("UPDATE edit_items SET covers = ?, manual = 1 WHERE id = ?", (json.dumps(covers) if covers else None, body.id))
         c.commit()
         out = edit_payload(c)
         c.close()
@@ -880,8 +997,10 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         changed = body.model_dump(exclude_unset=True)
         allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
                    "highlights_period": ("day", "week", "month", "year"), "frame_rate": (24, 25, 30, 50, 60),
-                   "crossfades": ("never", "sometimes", "often")}
-        limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
+                   "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story")}
+        if "planner_model" in changed and not (0 < len((changed["planner_model"] or "").strip()) <= 100):
+            raise HTTPException(400, "Choose a planning model.")
+        limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
         for key, value in changed.items():
             if key == "name":
                 if (value or "").strip():
