@@ -143,7 +143,7 @@ function show(name) {
   view.replaceChildren();
   clearTimeout(F.timer);
   clearTimeout(F.smartTimer);
-  ({ library: renderLibrary, people: renderPeople, film: renderFilm, photos: renderPhotos, setup: renderSetup })[name]();
+  ({ library: renderLibrary, people: renderPeople, film: renderFilm, timeline: renderTimeline, photos: renderPhotos, setup: renderSetup })[name]();
 }
 
 function emptyState(title, text, action) {
@@ -830,7 +830,7 @@ function renderSetup() {
   }
   const set = S.project.settings;
   const save = async change => {
-    try { const r = await api('/api/settings', change); Object.assign(set, r); if (r.name) { S.project.name = r.name; $('#projectName').textContent = r.name; } }
+    try { const r = await api('/api/settings', change); Object.assign(set, r); if (r.name) { S.project.name = r.name; $('#projectName').textContent = r.name; } markUnsaved(); }
     catch (err) { toast(err.message); }
   };
   const moods = ['Warm and nostalgic', 'Fun and energetic', 'Funny', 'Gentle and calm', 'A bit of everything'];
@@ -847,7 +847,7 @@ function renderSetup() {
   const sizeLine = h('div', { class: 'dim small', style: 'margin-top:10px' });
   const drawSize = () => {
     const [w, hgt] = set.size || opts.size;
-    sizeLine.textContent = `The film will be ${w} × ${hgt} pixels at 30 frames a second, in standard dynamic range.`;
+    sizeLine.textContent = `The film will be ${w} × ${hgt} pixels at ${set.frame_rate} frames a second, in standard dynamic range.`;
   };
   drawSize();
   const shapes = { '16:9': '16:9 landscape (TVs, most screens)', '9:16': '9:16 portrait (phones)', '4:3': '4:3 (older screens, tablets)',
@@ -863,33 +863,77 @@ function renderSetup() {
       h('textarea', { rows: 2, value: set[`${which}_text`] || '', placeholder: fallback, 'aria-label': `${which === 'start' ? 'Opening' : 'Closing'} message`,
         onchange: e => save({ [`${which}_text`]: e.target.value }) }));
   };
-  const fileInfo = h('div', { class: 'dim small', style: 'margin-top:8px' });
+  const fileInfo = h('div', { class: 'dim small', style: 'margin-top:8px', id: 'fileInfo' });
+  const describeFile = () => {
+    const where = S.project.file ? `Saved as ${S.project.file}.` : 'Not saved to a file yet.';
+    fileInfo.textContent = `${S.project.unsaved ? 'There are unsaved changes. ' : ''}${where} A project file holds the settings, everything the app has learned, and the preview frames.`;
+  };
+  describeFile();
+  const markUnsaved = () => { S.project.unsaved = true; describeFile(); };
+  const level = (key, label, lo, hi, hint) => {
+    const shown = h('span', { class: 'dim small' }, `${set[key]} dB`);
+    return h('label', { class: 'field level', title: hint }, label,
+      h('span', {}, h('input', { type: 'range', min: lo, max: hi, step: 1, value: set[key], 'aria-label': label,
+        oninput: e => { shown.textContent = `${e.target.value} dB`; }, onchange: e => save({ [key]: +e.target.value }) }), ' ', shown));
+  };
+  const saveProject = async ask => {
+    let path;
+    if (ask) {
+      try { path = (await api('/api/pick', { kind: 'save' })).paths[0]; } catch (err) { toast(err.message); return false; }
+      if (!path) return false;
+    }
+    fileInfo.textContent = 'Saving…';
+    try {
+      const r = await api('/api/project/save', path ? { path } : {});
+      S.project.file = r.path;
+      S.project.unsaved = false;
+      describeFile();
+      toast(`Saved ${r.path} (${num(Math.round(r.megabytes))} MB)`);
+      return true;
+    } catch (err) { describeFile(); toast(err.message); return false; }
+  };
+  // Leaving the project: never lose changes without being asked.
+  const settle = async () => {
+    try { S.project.unsaved = (await api('/api/state')).project.unsaved; } catch { /* keep what we know */ }
+    if (!S.project.unsaved) return true;
+    const answer = await ask(`“${S.project.name}” has changes that are not saved.`, ['Save first', 'Discard changes', 'Cancel']);
+    if (answer === 'Save first') return saveProject(false);
+    return answer === 'Discard changes';
+  };
+  const openProject = async () => {
+    if (!(await settle())) return;
+    let picked;
+    try { picked = (await api('/api/pick', { kind: 'project' })).paths; } catch (err) { toast(err.message); return; }
+    if (!picked.length) return;
+    let st;
+    try { st = await api('/api/project/open', { path: picked[0] }); } catch (err) {
+      if (!/unsaved changes/.test(err.message)) { toast(err.message); return; }
+      if ((await ask(err.message, ['Open the file anyway', 'Cancel'])) !== 'Open the file anyway') return;
+      try { st = await api('/api/project/open', { path: picked[0], replace: true }); } catch (err2) { toast(err2.message); return; }
+    }
+    applyState(st);
+    await Promise.all([loadLibrary(), loadPeople()]);
+    show('setup');
+  };
+  const newProject = async () => {
+    if (!(await settle())) return;
+    const name = await ask('Name the new project', ['Create', 'Cancel'], 'e.g. Family Video 2027');
+    if (!name) return;
+    try { applyState(await api('/api/projects', { name })); } catch (err) { toast(err.message); return; }
+    S.items = []; S.people = [];
+    show('setup');
+  };
   page.append(
     h('div', { class: 'card' }, h('h2', {}, 'Project'),
-      field('Name', h('input', { type: 'text', value: S.project.name, 'aria-label': 'Project name', onchange: e => save({ name: e.target.value }) })),
+      field('Name', h('input', { type: 'text', value: S.project.name, 'aria-label': 'Project name', onchange: e => save({ name: e.target.value }).then(markUnsaved) })),
       h('div', { class: 'toolbar', style: 'margin:12px 0 0' },
-        h('button', { onclick: async e => {
-          e.target.disabled = true;
-          fileInfo.textContent = 'Saving…';
-          try { const r = await api('/api/project/save', {}); fileInfo.textContent = `Saved to ${r.path} (${num(Math.round(r.megabytes))} MB).`; }
-          catch (err) { fileInfo.textContent = ''; toast(err.message); }
-          e.target.disabled = false;
-        } }, 'Save project file'),
-        h('button', { onclick: async () => {
-          let picked;
-          try { picked = (await api('/api/pick', { kind: 'project' })).paths; } catch (err) { toast(err.message); return; }
-          if (!picked.length) return;
-          try { applyState(await api('/api/project/open', { path: picked[0] })); } catch (err) { toast(err.message); return; }
-          await Promise.all([loadLibrary(), loadPeople()]);
-          show('setup');
-        } }, 'Open a project file…')),
-      fileInfo,
-      h('div', { class: 'dim small', style: 'margin-top:6px' }, 'A project is saved as one .avdp file holding its settings, everything the app learned, and its preview frames. ',
-        `While open it is kept in ${S.project.root}.`),
-      h('details', { style: 'margin-top:10px' }, h('summary', { class: 'dim' }, 'Other projects'),
-        h('div', { class: 'addrow', style: 'margin-top:8px' }, nameInput, h('button', { onclick: create }, 'Create new')), switcher)),
-    h('div', { class: 'card' }, h('h2', {}, 'Folders to search'),
-      h('p', { class: 'dim small', style: 'margin-top:0' }, 'Every photo and video inside these folders is considered, including subfolders.'),
+        h('button', { class: 'primary', onclick: () => saveProject(false) }, 'Save'),
+        h('button', { onclick: () => saveProject(true) }, 'Save As…'),
+        h('button', { onclick: openProject }, 'Open…'),
+        h('button', { onclick: newProject }, 'New…')),
+      fileInfo),
+    h('div', { class: 'card drop', id: 'dropFolders' }, h('h2', {}, 'Folders to search'),
+      h('p', { class: 'dim small', style: 'margin-top:0' }, 'Every photo and video inside these folders is considered, including subfolders. Drag folders here, or add them below.'),
       pathList(S.project.sources, p => act(() => api('/api/sources', { remove: p }))),
       addRow('…or paste a folder path', 'Add folder…', 'folder', '/api/sources'),
       h('div', { class: 'field' }, h('span', { style: 'color:var(--dim);font-size:12px' }, 'Only use what was taken between these dates (leave empty for no limit)'),
@@ -899,6 +943,9 @@ function renderSetup() {
       h('label', { class: 'field' }, 'Desired length',
         h('span', {}, h('input', { type: 'number', min: 1, max: 120, step: 1, value: set.target_minutes, style: 'width:80px', 'aria-label': 'Desired length in minutes',
           onchange: e => save({ target_minutes: +e.target.value }) }), ' minutes')),
+      h('label', { class: 'field' }, 'Photos and video',
+        h('span', {}, 'About ', h('input', { type: 'number', min: 0, max: 60, step: 1, value: Math.round(set.photo_share * 100), style: 'width:70px', 'aria-label': 'Share of the film given to photos, per cent',
+          onchange: e => save({ photo_share: Math.max(0, Math.min(60, +e.target.value || 0)) / 100 }) }), ' % of the film is photos; the rest is video')),
       h('div', { class: 'field' }, h('span', {}, 'Mood'), moodInput),
       moodChips,
       h('label', { class: 'field', style: 'margin-top:14px' }, 'About your family, and what matters in this film',
@@ -910,22 +957,79 @@ function renderSetup() {
       h('div', { class: 'grid2' },
         field('Resolution', pick('resolution', opts.resolutions, { '4k': '4K (2160p)' })),
         field('Shape', pick('aspect', opts.aspects, shapes)),
+        field('Frames a second', h('select', { 'aria-label': 'frame_rate', onchange: e => save({ frame_rate: +e.target.value }).then(drawSize) },
+          ...[[24, '24: the cinema look'], [25, '25: European television'], [30, '30: what most phones record'], [50, '50: smooth, European'], [60, '60: very smooth, larger file']]
+            .map(([v, t]) => h('option', { value: v, selected: set.frame_rate === v }, t)))),
         field('Quality', pick('quality', opts.qualities, qualities)),
         field('Format', pick('codec', Object.keys(opts.codecs), opts.codecs))),
       sizeLine,
       h('p', { class: 'dim small', style: 'margin-bottom:0' }, 'Clips and photos of a different shape are shown whole on black, never cropped. ',
         'High dynamic range is not offered: phone footage is nearly always standard range, and converting it would add nothing.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Transitions'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.event_fades, onchange: e => save({ event_fades: e.target.checked }) }),
+        ' Fade down and up around events (days that run together, such as a week away, stay as one chapter)'),
+      h('label', { class: 'field' }, 'Cross-fade between shots within an event',
+        h('select', { 'aria-label': 'crossfades', style: 'max-width:260px', onchange: e => save({ crossfades: e.target.value }) },
+          ...[['never', 'Never: plain cuts'], ['sometimes', 'Sometimes'], ['often', 'Often']].map(([v, t]) => h('option', { value: v, selected: set.crossfades === v }, t)))),
+      h('p', { class: 'dim small', style: 'margin-bottom:0' }, 'Speech is always cut cleanly. Transitions appear in the rendered film; the export for DaVinci Resolve uses plain cuts for you to dress there.')),
     h('div', { class: 'card' }, h('h2', {}, 'Title cards'),
       h('p', { class: 'dim small', style: 'margin-top:0' }, 'Both are off unless you tick them. Leave a message empty to use the one shown in grey.'),
       card('start'), card('end'),
       h('label', { class: 'check', style: 'margin-top:8px' }, h('input', { type: 'checkbox', checked: !!set.end_card_photo, onchange: e => save({ end_card_photo: e.target.checked }) }),
         ' Show a photo on the closing card (the first line goes above it, the rest below)')),
-    h('div', { class: 'card' }, h('h2', {}, 'Music'),
-      h('p', { class: 'dim small', style: 'margin-top:0' }, 'Tracks play in this order under the film and dip automatically when someone speaks.'),
+    h('div', { class: 'card drop', id: 'dropMusic' }, h('h2', {}, 'Music'),
+      h('p', { class: 'dim small', style: 'margin-top:0' }, 'Tracks play in this order under the film. Drag audio files here, or add them below.'),
       pathList(S.project.music, p => act(() => api('/api/music', { remove: p }))),
-      addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music')),
+      addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music'),
+      level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
+      level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
+      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')),
     h('div', { class: 'card', id: 'analysis' }));
   updateAnalysisCard();
+  // Dropping folders and audio files. A web page is told a dropped item's name and contents but not where
+  // it lives, so music is copied into the project and a folder is looked for near the ones already added.
+  const dropzone = (id, handle) => {
+    const zone = $(`#${id}`);
+    zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('over'); });
+    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    zone.addEventListener('drop', async e => {
+      e.preventDefault();
+      zone.classList.remove('over');
+      await handle([...e.dataTransfer.items].map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null)).filter(Boolean), [...e.dataTransfer.files]);
+      show('setup');
+    });
+  };
+  dropzone('dropFolders', async entries => {
+    for (const entry of entries.filter(en => en.isDirectory)) {
+      const children = await new Promise(resolve => entry.createReader().readEntries(list => resolve(list.slice(0, 8).map(c => c.name)), () => resolve([])));
+      try { applyState(await api('/api/sources/find', { name: entry.name, children })); } catch (err) { toast(err.message); }
+    }
+    if (!entries.some(en => en.isDirectory)) toast('Drop folders here. Single files are found through their folder.');
+  });
+  dropzone('dropMusic', async (entries, files) => {
+    for (const file of files) {
+      try {
+        const r = await fetch(`/api/music/upload?name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
+        if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+        applyState(await r.json());
+      } catch (err) { toast(err.message); }
+    }
+  });
+}
+
+// A small question box: resolves to the button pressed, or to the text typed when a prompt is given.
+function ask(message, buttons, prompt) {
+  return new Promise(resolve => {
+    const input = prompt ? h('input', { type: 'text', placeholder: prompt, style: 'width:100%;margin-top:10px' }) : null;
+    const close = value => { box.remove(); resolve(value); };
+    const box = h('div', { class: 'modal' }, h('div', { class: 'modal-box', role: 'dialog', 'aria-modal': 'true' },
+      h('p', { style: 'margin:0' }, message), input,
+      h('div', { class: 'toolbar', style: 'margin:16px 0 0;justify-content:flex-end' }, ...buttons.map((label, i) =>
+        h('button', { class: i === 0 ? 'primary' : '', onclick: () => close(/cancel/i.test(label) ? null : (input ? input.value.trim() || null : label)) }, label)))));
+    document.body.append(box);
+    (input || box.querySelector('button')).focus();
+    box.addEventListener('keydown', e => { if (e.key === 'Escape') close(null); if (e.key === 'Enter' && input) close(input.value.trim() || null); });
+  });
 }
 
 function updateAnalysisCard() {
@@ -973,35 +1077,19 @@ async function renderFilm() {
 function drawFilm(page) {
   const { items, stats, settings, music } = F.data;
   page.replaceChildren();
-  const minutes = h('input', { type: 'number', min: 1, max: 120, step: 1, value: settings.target_minutes, style: 'width:70px', 'aria-label': 'Film length in minutes' });
-  const build = h('button', { class: 'primary', onclick: async () => {
-    build.disabled = true;
-    build.textContent = 'Choosing moments…';
-    try { F.data = await api('/api/edit/build', { target_minutes: +minutes.value || settings.target_minutes }); } catch (err) { toast(err.message); }
-    if (S.view === 'film') { drawFilm(page); pollRender(); pollSmart(); }
-  } }, items.length ? 'Rebuild' : 'Build the film');
   const pct = k => `${Math.round((100 * stats[k]) / (stats.seconds || 1))}%`;
   const cardSecs = (settings.start_card ? settings.start_card_seconds : 0) + (settings.end_card ? settings.end_card_seconds : 0);
   page.append(
     h('h2', {}, 'Film'),
-    h('p', { class: 'hint' }, 'The film is made of moments from across the year: speech cut on sentence boundaries, steady video set to music, and photos. ',
-      '“Build the film” chooses them by rule (sharpness, steadiness, who is in shot, clear speech). “Let it direct” has models watch and read everything first, ',
-      'so the choice follows what actually happened. Either way, click any shot to change where it starts and ends or to take it out. ',
-      'Rebuilding keeps every shot you adjusted and everything marked Must use, and never brings back what you removed.'),
-    h('div', { class: 'toolbar' }, h('label', { class: 'dim' }, 'Length ', minutes, ' minutes'), build,
-      items.length ? h('span', { class: 'dim' }, `${(stats.seconds / 60).toFixed(1)} min of shots${cardSecs ? ` + ${cardSecs}s of title cards` : ''} · ${num(stats.items)} shots · ` +
-        `${pct('broll')} video over music · ${pct('talk')} speech · ${pct('photo')} photos`) : null));
-  page.append(h('div', { class: 'card' }, h('h2', {}, 'Let it direct'),
-    h('p', { class: 'dim small', style: 'margin-top:0' }, 'A vision model watches every clip and photo and writes down what happens. ',
-      'A planning model then reads those notes with everything that was said, works out which days mattered, and chooses the moments.'),
-    h('p', { class: 'small', style: 'margin:0' }, settings.brief || F.data.settings.mood
-      ? h('span', { class: 'dim' }, 'It will use the mood and notes from the Project tab. ')
-      : h('span', {}, 'It works better if you tell it about your family first. '),
-      h('a', { class: 'link', onclick: () => show('setup') }, 'Open the Project tab')),
-    h('div', { id: 'smartBox', style: 'margin-top:10px' }),
-    settings.story ? h('p', { style: 'margin-bottom:0' }, h('b', {}, 'The story it sees: '), settings.story) : null));
+    h('p', { class: 'hint' }, 'Press Direct and the app watches every clip and photo, reads what was said, decides which days mattered, and cuts the film. ',
+      'It follows the length, mood and notes on the Project tab and the ranks on the People tab. Fine-tune the result on the Timeline tab.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Direct'),
+      h('div', { id: 'smartBox' }),
+      settings.story ? h('p', { style: 'margin-bottom:0' }, h('b', {}, 'The story it sees: '), settings.story) : null),
+    items.length ? h('p', { class: 'dim' }, `The film now: ${(stats.seconds / 60).toFixed(1)} minutes of shots${cardSecs ? ` plus ${cardSecs} seconds of title cards` : ''} · ${num(stats.items)} shots · ` +
+      `${pct('broll')} video over music · ${pct('talk')} speech · ${pct('photo')} photos`) : null);
   if (!items.length) {
-    page.append(emptyState('No film yet', 'Press “Build the film” for a quick rule-based cut, or let it direct for a considered one.'));
+    page.append(emptyState('No film yet', 'Press “Direct the film” above. The first time, it watches everything, which takes a while; after that it is quick.'));
     return;
   }
   page.append(
@@ -1052,6 +1140,8 @@ async function pollSmart() {
   if (r.running) F.smartTimer = setTimeout(pollSmart, 2000);
 }
 
+const fmtEta = s => (s < 90 ? 'about a minute' : s < 3600 ? `about ${Math.round(s / 60)} minutes` : `about ${(s / 3600).toFixed(1)} hours`);
+
 function drawSmart(r) {
   const box = $('#smartBox');
   if (!box) return;
@@ -1060,25 +1150,39 @@ function drawSmart(r) {
     ? 'Clips and photos are watched on this computer. The planning step sends text (descriptions and transcripts, no pictures) to the service you configured.'
     : 'Everything runs on this computer.';
   const facts = `${num(r.described)} of ${num(total)} clips and photos described · ${num(r.events)} events read · ${num(r.voices)} voices found`;
+  const steps = (r.stages || []).map(st => h('li', { class: st.state }, st.state === 'done' ? '✓ ' : st.state === 'now' ? '● ' : '○ ', st.label));
+  const feed = notes => h('ol', { class: 'feed', reversed: true }, ...[...(notes || [])].reverse().map(n => h('li', {}, n)));
   if (r.running) {
     box.replaceChildren(
-      h('div', { class: 'small dim' }, r.message || 'Working…'),
+      h('ul', { class: 'steps' }, ...steps),
       h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(100 * (r.fraction || 0))}%` })),
-      h('div', { class: 'toolbar', style: 'margin:0' },
+      h('div', {}, r.message || 'Working…', r.eta_seconds ? h('span', { class: 'dim' }, ` · ${fmtEta(r.eta_seconds)} left in this step`) : null,
+        r.elapsed ? h('span', { class: 'dim' }, ` · ${fmtDur(r.elapsed)} so far`) : null),
+      h('div', { class: 'toolbar', style: 'margin:10px 0 0' },
         h('button', { onclick: async () => { try { await api('/api/smart', { action: 'stop' }); } catch (err) { toast(err.message); } pollSmart(); } }, 'Stop'),
-        h('span', { class: 'dim small' }, facts)));
+        h('span', { class: 'dim small' }, 'It can be stopped at any time and carries on from where it left off.')),
+      (r.notes || []).length ? h('div', {}, h('h3', { style: 'margin-top:14px' }, 'What it has decided so far'), feed(r.notes)) : '');
     return;
   }
+  const sum = r.summary;
   box.replaceChildren(
-    h('div', { class: 'toolbar', style: 'margin:0 0 6px' },
-      h('button', { class: 'primary', onclick: async () => {
+    h('div', { class: 'toolbar', style: 'margin:0 0 8px' },
+      h('button', { class: 'primary big', onclick: async () => {
         try { drawSmart(await api('/api/smart', { action: 'start' })); F.smartRunning = true; } catch (err) { toast(err.message); }
-        F.smartTimer = setTimeout(pollSmart, 2000);
-      } }, r.described ? (r.describe_pending ? 'Carry on watching and direct the film' : 'Direct the film again') : 'Watch everything and direct the film'),
+        F.smartTimer = setTimeout(pollSmart, 1500);
+      } }, r.events ? 'Direct the film again' : 'Direct the film'),
       h('span', { class: 'dim small' }, facts)),
     r.error ? h('div', { class: 'small', style: 'color:var(--bad)' }, `It stopped: ${r.message}`) : (r.message && !r.done ? h('div', { class: 'small dim' }, r.message) : ''),
-    h('div', { class: 'small dim' }, `${where} Watching a whole year for the first time takes a few hours; it can be stopped and carried on later. `,
-      `Models: ${r.vision_model} to watch, ${r.planner_model} to plan.`));
+    sum ? h('div', { class: 'summary' },
+      h('div', {}, `Last time: ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots, from ${num(sum.events)} events, in ${fmtDur(r.elapsed || 0)}. ${num(sum.left_out)} events were left out as routine or empty.`),
+      sum.headline && sum.headline.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Headline events: '), sum.headline.join(' · ')) : null,
+      h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `Everything it decided (${(r.notes || []).length} notes)`), feed(r.notes))) : '',
+    h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Watching a whole year for the first time takes a few hours; directing again afterwards takes minutes. `,
+      `Models: ${r.vision_model} to watch, ${r.planner_model} to plan. `,
+      h('a', { class: 'link', title: 'Chooses shots by sharpness, steadiness, faces and clear speech, without the models', onclick: async () => {
+        try { F.data = await api('/api/edit/build', {}); } catch (err) { toast(err.message); return; }
+        drawFilm($('.page')); pollRender(); pollSmart();
+      } }, 'Make a quick cut by rule instead')));
 }
 
 async function pollRender() {
@@ -1138,6 +1242,7 @@ async function openTrim(item) {
     try { F.data = await promise; } catch (err) { toast(err.message); return; }
     close();
     if (S.view === 'film') { drawFilm($('.page')); pollRender(); pollSmart(); }
+    if (S.view === 'timeline') { TL.data = F.data; drawTimeline($('.page')); }
   };
   const remove = never => () => {
     if (never) { const it = S.byId.get(item.media_id); if (it) it.c = 'exclude'; }
@@ -1242,6 +1347,186 @@ document.addEventListener('keydown', e => {
   else return;
   e.preventDefault();
 });
+
+// ------------------------------------------------------------------ timeline
+// The film laid out left to right. Drag a shot to slide it earlier or later, drag its ends to trim,
+// select it to lock or remove it. Zoom with the slider or Ctrl + wheel.
+
+const TL = { pps: 30, sel: null, data: null };
+const TL_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+
+async function renderTimeline() {
+  if (!S.project) return show('setup');
+  const page = h('div', { class: 'page tlpage' });
+  view.append(page);
+  try { TL.data = await api('/api/edit'); } catch (err) { toast(err.message); return; }
+  F.data = TL.data;
+  if (S.view !== 'timeline') return;
+  drawTimeline(page);
+}
+
+async function tlApply(promise) {
+  try { TL.data = await promise; } catch (err) { toast(err.message); return; }
+  F.data = TL.data;
+  if (S.view === 'timeline') drawTimeline($('.page'));
+}
+
+function drawTimeline(page) {
+  const { items, events } = TL.data;
+  const keepScroll = $('.tl-scroll') ? $('.tl-scroll').scrollLeft : 0;
+  page.replaceChildren(h('h2', {}, 'Timeline'),
+    h('p', { class: 'hint' }, 'The film from left to right. Drag a shot sideways to slide it earlier or later; drag either end to trim it; click it to lock, adjust or remove it. ',
+      'Anything you move or trim is locked in place. When you have made your changes, Rebuild fills the rest of the film around them.'));
+  if (!items.length) {
+    page.append(emptyState('Nothing on the timeline yet', 'Direct the film first.', h('button', { class: 'primary', onclick: () => show('film') }, 'Open the Film tab')));
+    return;
+  }
+  const dur = i => i.src_out - i.src_in;
+  const starts = [];
+  let total = 0;
+  for (const it of items) { starts.push(total); total += dur(it); }
+  const pps = TL.pps;
+  const x = t => t * pps;
+  const sel = items.find(i => i.id === TL.sel) || null;
+
+  const rebuild = h('button', { class: 'primary', title: 'Keeps everything locked, never brings back what you removed, and refills the rest', onclick: async () => {
+    rebuild.disabled = true;
+    rebuild.textContent = 'Rebuilding…';
+    await tlApply(api('/api/edit/build', {}));
+  } }, 'Rebuild around my changes');
+  const zoom = h('input', { type: 'range', min: 0, max: 100, value: Math.round(100 * Math.log(pps / 2) / Math.log(120)), 'aria-label': 'Zoom', style: 'width:180px',
+    oninput: e => { setZoom(2 * Math.pow(120, e.target.value / 100)); } });
+  const setZoom = (value, anchorX) => {
+    const sc = $('.tl-scroll');
+    const centre = ((anchorX ?? sc.clientWidth / 2) + sc.scrollLeft) / TL.pps;
+    TL.pps = Math.max(2, Math.min(240, value));
+    drawTimeline(page);
+    $('.tl-scroll').scrollLeft = centre * TL.pps - (anchorX ?? $('.tl-scroll').clientWidth / 2);
+  };
+  page.append(h('div', { class: 'toolbar' }, rebuild,
+    h('label', { class: 'dim' }, 'Zoom ', zoom),
+    h('span', { class: 'dim' }, `${fmtDur(total)} · ${num(items.length)} shots · ${num(items.filter(i => i.manual).length)} locked`)));
+
+  const inner = h('div', { class: 'tl-inner', style: `width:${x(total) + 60}px` });
+  const step = TL_STEPS.find(st => st * pps >= 70) || 600;
+  const ruler = h('div', { class: 'tl-ruler' });
+  for (let t = 0; t <= total; t += step) ruler.append(h('span', { style: `left:${x(t)}px` }, fmtDur(t)));
+  const evRow = h('div', { class: 'tl-events' });
+  for (let i = 0; i < items.length;) {
+    let j = i;
+    while (j + 1 < items.length && items[j + 1].event_id === items[i].event_id) j++;
+    const ev = events[items[i].event_id];
+    const label = ev ? ev.title : fmtDay(items[i].when.slice(0, 10));
+    evRow.append(h('div', { class: `tl-event ${ev && ev.weight >= 10 ? 'headline' : ''}`, style: `left:${x(starts[i])}px;width:${x(starts[j] + dur(items[j]) - starts[i]) - 2}px`,
+      title: `${fmtDay(items[i].when.slice(0, 10))}${ev ? ` · ${ev.title}: ${ev.summary}` : ''}` }, label));
+    i = j + 1;
+  }
+  const track = h('div', { class: 'tl-track' });
+  items.forEach((it, i) => {
+    track.append(h('div', { class: `tl-clip ${it.role} ${it.manual ? 'locked' : ''} ${it.id === TL.sel ? 'sel' : ''}`, dataset: { i },
+      style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
+      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}` },
+      h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
+      h('span', { class: 'tl-tag' }, `${it.anchor === 'start' ? '⇤ ' : it.anchor === 'end' ? '⇥ ' : it.manual ? '🔒 ' : ''}${fmtSecs(dur(it))}`)));
+  });
+  const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks' },
+    ...items.map((it, i) => (it.role === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
+  inner.append(ruler, evRow, track, music);
+  const scroll = h('div', { class: 'tl-scroll', tabIndex: 0 }, inner);
+  const inspect = h('div', { class: 'card', id: 'tlInspect', style: 'margin-top:14px' });
+  page.append(scroll, inspect);
+  scroll.scrollLeft = keepScroll;
+
+  // What is selected, and what can be done with it.
+  const select = id => { TL.sel = id; drawTimeline(page); };
+  if (!sel) {
+    inspect.append(h('span', { class: 'dim' }, 'Click a shot to see it here.'));
+  } else {
+    const i = items.indexOf(sel);
+    const ev = events[sel.event_id];
+    const nudge = (label, din, dout) => h('button', { onclick: () => tlApply(api('/api/edit/item', { id: sel.id, src_in: Math.max(0, sel.src_in + din), src_out: sel.src_out + dout })) }, label);
+    inspect.append(h('div', { class: 'tl-detail' },
+      h('img', { src: sel.thumb ? `/${sel.thumb}` : `/api/quickthumb/${sel.media_id}`, alt: '' }),
+      h('div', {},
+        h('div', { class: 'name' }, sel.name),
+        h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.role === 'talk' ? 'speech' : sel.role === 'photo' ? 'photo' : 'video over music'}`),
+        h('div', { class: 'small', style: 'margin:6px 0' }, sel.kind === 'video'
+          ? `Uses ${fmtClock(sel.src_in)} to ${fmtClock(sel.src_out)} of a ${fmtDur(sel.media_duration)} clip (${fmtSecs(dur(sel))}); at ${fmtDur(starts[i])} in the film.`
+          : `Shown for ${fmtSecs(dur(sel))}, at ${fmtDur(starts[i])} in the film.`),
+        h('div', { class: 'btns' },
+          sel.anchor ? null : h('button', { disabled: i === 0, onclick: () => tlApply(api('/api/edit/move', { id: sel.id, to: Math.max(0, i - 1) })) }, '◀ Earlier'),
+          sel.anchor ? null : h('button', { disabled: i === items.length - 1, onclick: () => tlApply(api('/api/edit/move', { id: sel.id, to: i + 1 })) }, 'Later ▶'),
+          sel.kind === 'video' ? nudge('Start ½s sooner', -0.5, 0) : null,
+          sel.kind === 'video' ? nudge('Start ½s later', 0.5, 0) : null,
+          nudge('End ½s sooner', 0, -0.5), nudge('End ½s later', 0, 0.5)),
+        h('div', { class: 'btns', style: 'margin-top:6px' },
+          h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
+          h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
+          h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),
+          h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')))));
+  }
+
+  // Dragging: the middle of a shot slides it, either end trims it.
+  let drag = null;
+  track.addEventListener('pointerdown', e => {
+    const el = e.target.closest('.tl-clip');
+    if (!el) return;
+    const i = +el.dataset.i;
+    const it = items[i];
+    const edge = e.target.classList.contains('tl-h') ? (e.target.classList.contains('l') ? 'l' : 'r') : null;
+    drag = { el, i, it, edge, x0: e.clientX, moved: false, left: x(starts[i]), width: x(dur(it)) };
+    el.setPointerCapture(e.pointerId);
+  });
+  track.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x0;
+    if (Math.abs(dx) > 4) drag.moved = true;
+    if (!drag.moved) return;
+    const { el, it, edge } = drag;
+    if (edge === 'r') {
+      const limit = it.kind === 'video' ? it.media_duration : 15;
+      drag.out = Math.max(it.src_in + 0.5, Math.min(limit, it.src_out + dx / pps));
+      el.style.width = `${x(drag.out - it.src_in)}px`;
+    } else if (edge === 'l' && it.kind === 'video') {
+      drag.in = Math.max(0, Math.min(it.src_out - 0.5, it.src_in + dx / pps));
+      el.style.left = `${drag.left + x(drag.in - it.src_in)}px`;
+      el.style.width = `${x(it.src_out - drag.in)}px`;
+    } else if (!edge && !it.anchor) {
+      el.style.transform = `translateX(${dx}px)`;
+      el.classList.add('dragging');
+    }
+    if (edge) el.querySelector('.tl-tag').textContent = fmtSecs((drag.out ?? it.src_out) - (drag.in ?? it.src_in));
+  });
+  track.addEventListener('pointerup', e => {
+    if (!drag) return;
+    const { i, it, edge, moved } = drag;
+    const dx = e.clientX - drag.x0;
+    drag = null;
+    if (!moved) return select(it.id);
+    TL.sel = it.id;
+    if (edge) return tlApply(api('/api/edit/item', { id: it.id, src_in: edge === 'l' && it.kind === 'video' ? Math.max(0, it.src_in + dx / pps) : it.src_in,
+      src_out: edge === 'r' ? Math.max(it.src_in + 0.5, it.src_out + dx / pps) : it.src_out }));
+    if (it.anchor) return drawTimeline(page);
+    // Where its middle was dropped decides its new place among the other shots.
+    const centre = starts[i] + dur(it) / 2 + dx / pps;
+    const to = items.filter((o, k) => k !== i && !o.anchor && starts[k] + dur(o) / 2 < centre).length;
+    tlApply(api('/api/edit/move', { id: it.id, to }));
+  });
+  scroll.addEventListener('wheel', e => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    setZoom(TL.pps * (e.deltaY < 0 ? 1.25 : 0.8), e.clientX - scroll.getBoundingClientRect().left);
+  }, { passive: false });
+  scroll.addEventListener('keydown', e => {
+    if (!sel) return;
+    const i = items.indexOf(sel);
+    if (e.key === 'Delete') { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); }
+    else if (e.key === 'ArrowRight' && i < items.length - 1) select(items[i + 1].id);
+    else if (e.key === 'ArrowLeft' && i > 0) select(items[i - 1].id);
+    else return;
+    e.preventDefault();
+  });
+}
 
 // ------------------------------------------------------------------ start
 

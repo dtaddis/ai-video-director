@@ -6,7 +6,7 @@ Everything runs on your own computer. No footage, audio, transcripts or faces ar
 
 **Status: early but complete end to end.** It ingests, analyses, has local models watch and read everything, plans a
 film from that, renders it, and exports a timeline for DaVinci Resolve. Still rough: cuts are not yet timed to the
-music's beat, there are no dissolves, speaker recognition is approximate, and the Resolve import has not been tested
+music's beat, speaker recognition is approximate, and the Resolve import has not been tested
 across versions.
 
 ## What it does
@@ -20,12 +20,18 @@ across versions.
   are recognised and left out.
 - **Directing** – a planning model reads those notes with the transcripts, your description of your family, the mood
   you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
-- **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Music
-  dips under speech automatically.
+- **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Speech
+  is brought up to a steady level and the music dips well under it. Events fade in and out; shots within an event
+  sometimes cross-fade.
 - **Output** – an MP4 at the resolution, shape (landscape, portrait, 4:3, 16:10, square), quality and codec (H.264,
   H.265, AV1, MPEG-4) you choose, and a timeline (FCPXML) that DaVinci Resolve opens with every shot still editable.
 
 ## The app
+
+**Windows:** double-click `run.bat`. **Mac or Linux:** run `./run.sh`.
+
+The script installs what is missing (uv, which fetches Python and the app's parts; and, if you agree, the model),
+then starts the app. Run it every time: after the first run it starts at once. Or do it by hand:
 
 ```bash
 uv sync
@@ -40,9 +46,10 @@ It opens in your browser and is served only to this computer.
   spoken words and descriptions. Mark anything *Must use* or *Don't use*, or put it straight into the film.
 - **People** – name people, merge the same person's different looks, and rank them: ★ Star, ✦ Co-star,
   ● Plot character, ○ Extra. The film favours moments with the highest-ranked people.
-- **Film** – *Let it direct* for a considered cut, or *Build* for a quick rule-based one. Click any shot to drag its
-  start and end, lock it, make it the opening or closing shot, or take it out. Rebuilding keeps what you locked and
-  never brings back what you removed. Render, or export for Resolve.
+- **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. Then
+  render, or export for Resolve.
+- **Timeline** – the film left to right, with zoom. Drag a shot to slide it earlier or later, drag its ends to trim,
+  click it to lock or remove it. *Rebuild* refills the film around your changes and never brings back what you removed.
 - **Photos** – photo highlights: the best few photos of each day, week, month or year (five a month makes a calendar).
 
 Keyboard in the library: arrows move, Enter opens, `M` must use, `X` don't use, `I` / `O` mark the part to use.

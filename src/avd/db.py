@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS edit_items (
     event_id INTEGER,
     score REAL,
     manual INTEGER DEFAULT 0,        -- locked: you adjusted or locked it, so rebuilding the edit leaves it alone
-    anchor TEXT                      -- 'start' or 'end': it opens or closes the film whatever its date
+    anchor TEXT,                     -- 'start' or 'end': it opens or closes the film whatever its date
+    order_at TEXT                    -- where you slid it to on the timeline: it sorts as if taken at this time
 );
 CREATE TABLE IF NOT EXISTS edit_rejects (
     id INTEGER PRIMARY KEY,
@@ -168,6 +169,7 @@ MIGRATIONS = [
     ("media", "trim_out", "REAL"),
     ("speech", "speaker", "TEXT"),
     ("edit_items", "anchor", "TEXT"),
+    ("edit_items", "order_at", "TEXT"),
     ("speech", "voice_id", "INTEGER"),
     ("speech", "voice", "BLOB"),
     ("people", "is_main", "INTEGER DEFAULT 0"),

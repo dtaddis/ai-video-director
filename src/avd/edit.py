@@ -38,6 +38,7 @@ class Candidate:
     manual: bool = False  # you adjusted this item in the edit; keep it exactly
     text: str = ""  # for speech: the words said, used to avoid showing the same line twice
     anchor: str | None = None  # 'start' or 'end': opens or closes the film whatever its date
+    order_at: str | None = None  # set when you slide a shot along the timeline: it sorts as if taken then
 
     @property
     def seconds(self) -> float:
@@ -375,7 +376,7 @@ def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = 
 def order_key(c) -> tuple:
     """Film order: the shot you chose to open with, then everything by date, then the one you chose to close with."""
     anchor = c.anchor if isinstance(c, Candidate) else c["anchor"]
-    when = c.when if isinstance(c, Candidate) else c["captured_at"]
+    when = (c.order_at or c.when) if isinstance(c, Candidate) else (c["order_at"] or c["captured_at"])
     media_id, src_in = (c.media_id, c.src_in) if isinstance(c, Candidate) else (c["media_id"], c["src_in"])
     return ({"start": 0, "end": 2}.get(anchor, 1), when, media_id, src_in)
 
@@ -385,8 +386,8 @@ def order_key(c) -> tuple:
 def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
     con.execute("DELETE FROM edit_items")
     con.executemany(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor) for i, c in enumerate(items)],
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at) for i, c in enumerate(items)],
     )
     con.commit()
 
@@ -404,7 +405,7 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
     """Plan the film afresh, keeping every item you adjusted by hand."""
     kept = [
         Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
-                  locked=True, manual=True, anchor=r["anchor"])
+                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"])
         for r in load(con) if r["manual"]
     ]
     from . import director  # here, not at the top: the director builds on this module
@@ -478,3 +479,32 @@ def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | N
     con.execute("UPDATE media SET choice = 'pin' WHERE id = ?", (media_id,))
     reorder(con)
     return cur.lastrowid
+
+
+def move(con: sqlite3.Connection, item_id: int, to_index: int) -> None:
+    """Slide a shot to another place in the film. It is locked there: it now sorts as if it had
+    been taken between its new neighbours, so rebuilding the film keeps it where you put it."""
+    from datetime import datetime, timedelta
+
+    rows = [r for r in load(con) if not r["anchor"]]
+    mover = next((r for r in rows if r["id"] == item_id), None)
+    if mover is None:
+        return
+    others = [r for r in rows if r["id"] != item_id]
+    to_index = max(0, min(to_index, len(others)))
+
+    def at(r) -> datetime:
+        return datetime.fromisoformat(r["order_at"] or r["captured_at"])
+
+    before = at(others[to_index - 1]) if to_index > 0 else None
+    after = at(others[to_index]) if to_index < len(others) else None
+    if before is None and after is None:
+        return
+    if before is None:
+        when = after - timedelta(seconds=1)
+    elif after is None:
+        when = before + timedelta(seconds=1)
+    else:
+        when = before + min((after - before) / 2, timedelta(seconds=1)) if after > before else before + timedelta(microseconds=1)
+    con.execute("UPDATE edit_items SET order_at = ?, manual = 1 WHERE id = ?", (when.isoformat(timespec="microseconds"), item_id))
+    reorder(con)

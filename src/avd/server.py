@@ -96,6 +96,11 @@ class ItemLock(BaseModel):
     anchor: str | None = None  # 'start' | 'end' | 'none'; leave out to keep as is
 
 
+class ItemMove(BaseModel):
+    id: int
+    to: int  # the place it should take among the shots, counting from 0
+
+
 class ItemAdd(BaseModel):
     media_id: int
 
@@ -810,6 +815,17 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         if body.anchor not in (None, "start", "end", "none"):
             raise HTTPException(400, "A shot can open the film, close it, or neither.")
         edit.set_lock(c, body.id, body.locked, "keep" if body.anchor is None else body.anchor)
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.post("/api/edit/move")
+    def move_item(body: ItemMove):
+        """Slide a shot earlier or later in the film; it stays where it is put."""
+        c = con()
+        if c.execute("SELECT 1 FROM edit_items WHERE id = ?", (body.id,)).fetchone() is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        edit.move(c, body.id, body.to)
         out = edit_payload(c)
         c.close()
         return out

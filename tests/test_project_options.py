@@ -286,3 +286,22 @@ def test_fades_around_events_and_cross_fades_within(film):  # noqa: F811
     result = render.render(con, proj, out / "fades.mp4", size=(320, 180))
     with av.open(result["path"]) as c:
         assert c.streams.video[0].frames == total  # every frame accounted for, cross-fades included
+
+
+def test_sliding_a_shot_along_the_timeline(client):
+    items = client.post("/api/edit/build", json={}).json()["items"]
+    ids = [i["id"] for i in items]
+    mover = ids[4]
+    # Slide the fifth shot to second place.
+    moved = client.post("/api/edit/move", json={"id": mover, "to": 1}).json()["items"]
+    order = [i["id"] for i in moved]
+    assert order.index(mover) == 1 and next(i for i in moved if i["id"] == mover)["manual"] is True
+    assert [i for i in order if i != mover] == [i for i in ids if i != mover]  # nothing else changed places
+    # To the very end, then to the very start.
+    assert [i["id"] for i in client.post("/api/edit/move", json={"id": mover, "to": 999}).json()["items"]][-1] == mover
+    assert [i["id"] for i in client.post("/api/edit/move", json={"id": mover, "to": 0}).json()["items"]][0] == mover
+    # Rebuilding keeps it where it was put.
+    media = next(i["media_id"] for i in moved if i["id"] == mover)
+    rebuilt = client.post("/api/edit/build", json={}).json()["items"]
+    assert rebuilt[0]["media_id"] == media and rebuilt[0]["manual"] is True
+    assert client.post("/api/edit/move", json={"id": 99999, "to": 0}).status_code == 404
