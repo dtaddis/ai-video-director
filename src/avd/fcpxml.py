@@ -112,7 +112,7 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
             clip = ET.SubElement(spine, "asset-clip", ref=aid, offset=offset, name=Path(s.path).name, start=start,
                                  duration=duration, format=fid, tcFormat="NDF")
             if s.has_audio and s.role != "talk":
-                ET.SubElement(clip, "adjust-volume", amount=broll_db)
+                ET.SubElement(clip, "adjust-volume", amount="-96dB" if s.quiet else broll_db)
             clip_start = start
         else:
             clip = ET.SubElement(spine, "video", ref=aid, offset=offset, name=Path(s.path).name, start="0s", duration=duration)

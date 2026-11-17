@@ -167,3 +167,41 @@ def test_the_app_sees_what_a_direct_run_wrote(film):  # noqa: F811
     assert client.get("/api/edit").json()["settings"]["story"] == "A day out, told by the people in it."
     client.post("/api/settings", json={"mood": "calm"})
     assert Project.load(proj.root).settings["story"] == "A day out, told by the people in it."
+
+
+def _words(text_times):
+    return [(a, b, w) for a, b, w in text_times]
+
+
+def test_passages_finish_their_sentences():
+    words = _words([(0.0, 0.3, "So"), (0.4, 0.8, "on"), (0.9, 1.3, "the"), (1.4, 1.9, "left."),
+                    (2.0, 2.4, "Here"), (2.5, 2.9, "we"), (3.0, 3.4, "have"), (3.5, 3.8, "the"),
+                    (3.9, 4.6, "new"), (4.7, 5.6, "confinement."), (7.0, 7.4, "Next"), (7.5, 8.0, "thing.")])
+    # Lines ended at "the": the sentence is finished, and it starts where it began.
+    assert script.snap(words, 5, 7) == (4, 9)
+    # Too far to finish (beyond the reach): it ends on the last full stop inside instead.
+    long = _words([(0.0, 0.5, "So"), (0.6, 1.1, "on"), (1.2, 1.7, "the"), (1.8, 2.6, "left.")]) + [(2.7 + k * 0.5, 3.1 + k * 0.5, "word") for k in range(80)]
+    assert script.snap(long, 0, 10) == (0, 3)
+    # No punctuation at all: a pause ends the thought.
+    flat = _words([(0, .3, "and"), (.4, .7, "then"), (.8, 1.1, "we"), (1.2, 1.5, "went"), (2.6, 2.9, "home"), (3.0, 3.3, "after")]
+                  + [(3.4 + k * 0.4, 3.7 + k * 0.4, "word") for k in range(50)])
+    assert script.snap(flat, 1, 2) == (0, 3)
+    # Room around the words, but never into the next or the last word.
+    t0, t1 = script.word_bounds(words, 4, 9, 30.0)
+    assert words[3][1] < t0 <= words[4][0] and words[9][1] < t1 < words[10][0]
+
+
+def test_pictures_under_music_never_cut_anyone_off():
+    words = _words([(1.0, 1.4, "Watch"), (1.5, 1.9, "your"), (2.0, 2.4, "step,"), (2.5, 2.9, "don't"), (3.0, 3.4, "stop."),
+                    (6.0, 6.4, "Very"), (6.5, 7.0, "blue.")])
+    assert edit.cut_off(words, 0.5, 2.2)  # stops in the middle of a word
+    assert edit.cut_off(words, 1.7, 4.0)  # starts halfway through the sentence
+    assert edit.cut_off(words, 0.5, 2.45)  # stops after "step," with the sentence going on
+    assert not edit.cut_off(words, 0.5, 4.0)  # the whole remark is heard
+    assert not edit.cut_off(words, 5.5, 8.0) and not edit.cut_off(words, 3.6, 5.8)
+
+
+def test_a_pause_after_um_is_not_an_ending():
+    words = _words([(0, .4, "it"), (.5, .9, "reminds"), (1.0, 1.3, "me"), (1.4, 1.6, "of"), (1.7, 2.0, "um"),
+                    (3.5, 3.9, "video"), (4.0, 4.5, "games."), (6.0, 6.3, "Next.")])
+    assert script.snap(words, 0, 4) == (0, 6)

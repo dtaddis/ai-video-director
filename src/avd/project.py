@@ -47,6 +47,8 @@ DEFAULT_SETTINGS = {
     "event_fades": True,  # fade down and up around events that get a sequence
     "telling": "highlights",  # highlights: music-led, the best moments | story: told through what people say
     "story_share": 0.6,  # in a story, the share of the film that is people speaking
+    "planner_provider": "local",  # local: a model on this computer | claude: Anthropic's Claude reads the words (never the pictures)
+    "cloud_model": "claude-opus-5-5",  # which Claude plans, when planner_provider is claude
     "crossfades": "sometimes",  # never | sometimes | often: cross-fade between shots within an event
     # Title cards: off unless you turn them on. Empty text means the default message,
     # "Welcome to <project>" and "Thanks for watching <project>".

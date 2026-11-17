@@ -556,6 +556,37 @@ def covers_of(row) -> list[dict]:
     return [c for c in covers if 0 <= c["at"] < length - 0.2]
 
 
+def cut_off(words: list[tuple[float, float, str]], a: float, b: float) -> bool:
+    """Would playing a..b of a recording cut someone off: start or stop in the middle of what
+    they are saying? A whole remark inside the stretch is fine to hear."""
+    from .script import _ends
+
+    inside = [k for k, w in enumerate(words) if w[1] > a + 0.05 and w[0] < b - 0.05]
+    if not inside:
+        return False
+    first, last = inside[0], inside[-1]
+    return (words[first][0] < a - 0.02 or words[last][1] > b + 0.02  # a word sliced through
+            or (first > 0 and not _ends(words, first - 1)) or not _ends(words, last))
+
+
+def quiet_ids(con: sqlite3.Connection, rows) -> set[int]:
+    """Pictures-over-music shots whose own sound would cut someone off mid-sentence: in those,
+    only the music is heard. Fragments of talk under music sound like a mistake."""
+    from .script import clip_words
+
+    want = {r["media_id"] for r in rows if r["role"] == "broll" and r["kind"] == "video"}
+    if not want:
+        return set()
+    lines: dict[int, list] = {}
+    marks = ",".join("?" * len(want))
+    for s in con.execute(f"SELECT * FROM speech WHERE media_id IN ({marks}) ORDER BY media_id, t0", tuple(want)):
+        if (s["no_speech_prob"] or 0) > 0.6 or (s["avg_logprob"] or 0) < -1.0:
+            continue
+        lines.setdefault(s["media_id"], []).append(s)
+    words = {mid: clip_words(ls) for mid, ls in lines.items()}
+    return {r["id"] for r in rows if r["media_id"] in want and r["role"] == "broll" and cut_off(words.get(r["media_id"], []), r["src_in"], r["src_out"])}
+
+
 def load(con: sqlite3.Connection) -> list[sqlite3.Row]:
     """The current edit, in order, joined with what is needed to show or render it."""
     return con.execute(

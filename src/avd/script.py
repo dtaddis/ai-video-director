@@ -26,6 +26,7 @@ from . import llm, understand
 
 RULES_VERSION = "2"  # bump when the instructions below change, so stored answers are not reused
 PART_CHARS = 14000  # how much transcript and description the model reads at once
+CLOUD_PART_CHARS = 320000  # Claude reads the whole of a long trip at once (about 80,000 tokens)
 PAD_IN, PAD_OUT = 0.3, 0.5  # breathing room around a passage, seconds
 MAX_PASSAGE = 150.0  # seconds: longer than this is a lecture, not a passage
 
@@ -36,10 +37,13 @@ PART_SCHEMA = llm.obj(
         rating={"type": "integer", "minimum": 1, "maximum": 5}, show={"type": "array", "items": {"type": "string"}})},
 )
 FILM_SCHEMA = llm.obj(
+    approach={"type": "string"},
     outline={"type": "string"},
     script={"type": "array", "items": {"type": "string"}},
+    reasons={"type": "array", "items": llm.obj(id={"type": "string"}, why={"type": "string"})},
     chapters={"type": "array", "items": llm.obj(at={"type": "string"}, title={"type": "string"})},
 )
+FILM_VERSION = "2"  # bump when the film instructions change; the parts already read are kept
 
 PART_SYSTEM = """You are the script editor of a film that is told mainly through what people say on camera.
 {brief}
@@ -64,9 +68,11 @@ The film is told through passages: things people said on camera, each played who
 Below are the scenes of the day in the order they were filmed, then every candidate passage: id | when filmed | length | rating | topic | what it says.
 
 Reply with:
+- approach: how you went about it, in three to six sentences: what you took the description above to ask for, the shape you chose for the film, and what you left out and why. Write it for the filmmaker, who wants to follow your thinking.
 - outline: two or three sentences on the story the film tells: how it begins, what it builds to, how it ends. Use only what the passages contain.
 - script: the passage ids to use, in the order the film plays them. Keep to the order things happened unless moving a passage makes the story clearer (for example, a general explanation before the places it explains). Make each passage lead into the next. Never use two passages that say the same thing. Open with a passage that sets the scene or draws the viewer in, and finish on one that feels like an ending.
   Where the person making the film talks to the camera (introducing the trip, reacting to a place, summing up), those passages hold the film together: use them, above all to open and to close. The film's description above says what matters most: follow it.
+- reasons: for every passage in the script, its id and one sentence on why it is in the film at that point and how it leads on from the one before.
 - chapters: where each new part of the story begins (usually a new place): the id of its first passage and a title of at most 5 words."""
 
 
@@ -97,7 +103,7 @@ def _length(t: float) -> str:
     return f"{int(t // 60)}m{int(t % 60):02d}s"
 
 
-def material(con: sqlite3.Connection) -> tuple[list[str], dict]:
+def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[list[str], dict]:
     """The footage as text, in the order it was filmed, cut into parts the model can read at once.
     Returns the parts and a lookup from the ids used in them (L12, c3) to the speech and media."""
     described = understand.for_media(con)
@@ -146,7 +152,7 @@ def material(con: sqlite3.Connection) -> tuple[list[str], dict]:
             ref["lines"][lid] = s
             who = f"[{confirmed[s['voice_id']]}] " if s["voice_id"] in confirmed else ""
             line = f"  {lid} {_clock(s['t0'])}-{_clock(s['t1'])} {who}{s['text'].strip()}"
-            if size + bsize + len(line) > PART_CHARS and size + bsize > PART_CHARS // 3:
+            if size + bsize + len(line) > part_chars and size + bsize > part_chars // 3:
                 # A long clip carries on into the next part.
                 current.extend(block)
                 flush()
@@ -156,24 +162,111 @@ def material(con: sqlite3.Connection) -> tuple[list[str], dict]:
             bsize += len(line) + 1
         current.extend(block)
         size += bsize
-        if size > PART_CHARS:
+        if size > part_chars:
             flush()
     flush()
     return parts, ref
 
 
-def _bounds(lines: list[sqlite3.Row], duration: float) -> tuple[float, float]:
-    """Start and end of a run of lines on word boundaries, with a little room either side."""
-    first, last = json.loads(lines[0]["words"] or "[]"), json.loads(lines[-1]["words"] or "[]")
-    t0 = first[0][0] if first else lines[0]["t0"]
-    t1 = last[-1][1] if last else lines[-1]["t1"]
-    return max(0.0, t0 - PAD_IN), min(duration or t1 + PAD_OUT, t1 + PAD_OUT)
+SENTENCE_END = (".", "?", "!", "…")
+PAUSE = 0.8  # seconds of silence that end a thought where the transcript has no full stops
+REACH_BACK, REACH_ON, REACH_FAR = 15.0, 12.0, 30.0  # how far a passage may grow to finish a sentence (far: rather than cut it)
+LONG_PAUSE = 2.0  # a pause this long ends a thought for certain
+# Words a thought does not end on, however long the pause after them.
+CARRY_ON = {"um", "uh", "er", "erm", "ah", "and", "but", "or", "so", "because", "of", "the", "a", "an", "to", "that", "with",
+            "for", "in", "on", "at", "like", "is", "are", "was", "were", "it's", "we", "i", "you", "they", "this", "my", "our", "your",
+            "when", "if", "where", "which", "who", "as", "about", "from", "by", "into", "just", "really", "very", "not", "than", "then"}
+
+
+def clip_words(lines: list[sqlite3.Row]) -> list[tuple[float, float, str]]:
+    """Every word of a clip's lines, in order: (start, end, text)."""
+    out = []
+    for s in lines:
+        ws = json.loads(s["words"] or "[]")
+        out.extend((float(w[0]), float(w[1]), str(w[2]).strip()) for w in ws if str(w[2]).strip())
+        if not ws and (s["text"] or "").strip():
+            out.append((float(s["t0"]), float(s["t1"]), s["text"].strip()))
+    return out
+
+
+def _ends(words, k: int, strong: bool = False) -> bool:
+    """Does a thought end after word k? A full stop always; a pause (a long one, if `strong`)
+    where the transcript has none, unless the word is one a sentence does not end on."""
+    if k < 0 or k + 1 >= len(words) or words[k][2].endswith(SENTENCE_END):
+        return True
+    bare = words[k][2].strip(",;:-\"' ").lower()
+    return words[k + 1][0] - words[k][1] >= (LONG_PAUSE if strong else PAUSE) and bare not in CARRY_ON
+
+
+def snap(words, s: int, e: int) -> tuple[int, int]:
+    """Move a passage's first and last words (indices) onto sentence boundaries. The transcriber
+    breaks lines wherever it likes, so a run of whole lines can still start or stop mid-sentence:
+    take in the rest of the sentence when it is close, otherwise end on the last full stop inside.
+    A full stop or a long pause is preferred to a short pause, which may only be a breath."""
+    if not words:
+        return s, e
+    # Start: back to where this sentence began, if that is near.
+    if not _ends(words, s - 1, strong=True):
+        back = [k for k in range(s, 0, -1) if words[s][0] - words[k - 1][0] <= REACH_BACK]
+        strong = next((k for k in back if _ends(words, k - 1, strong=True)), None)
+        weak = next((k for k in back if _ends(words, k - 1)), None)
+        if strong is not None:
+            s = strong
+        elif _ends(words, s - 1):
+            pass  # already after a pause
+        elif weak is not None:
+            s = weak
+        elif not back or back[-1] == 1 and words[s][0] - words[0][0] <= REACH_BACK:
+            s = 0
+        else:  # no beginning within reach: start at the next sentence inside, if there is one
+            nxt = next((j + 1 for j in range(s, e) if _ends(words, j)), None)
+            if nxt is not None and words[e][1] - words[nxt][0] >= 2.0:
+                s = nxt
+    # End: on to the end of the sentence, or back to the last one finished.
+    if not _ends(words, e, strong=True):
+        ahead = [j for j in range(e + 1, len(words)) if words[j][1] - words[e][1] <= REACH_FAR]
+        strong = next((j for j in ahead if _ends(words, j, strong=True)), None)
+        weak = next((j for j in ahead if _ends(words, j)), None)
+        inside = [j for j in range(e - 1, s - 1, -1) if words[j][1] - words[s][0] >= 2.0]
+        back = next((j for j in inside if _ends(words, j)), None)
+        span = words[e][1] - words[s][0]
+        if strong is not None and words[strong][1] - words[e][1] <= REACH_ON:
+            e = strong
+        elif _ends(words, e):
+            pass  # already at a pause
+        elif weak is not None and words[weak][1] - words[e][1] <= REACH_ON:
+            e = weak
+        elif back is not None and words[back][1] - words[s][0] >= 0.6 * span:
+            e = back
+        elif strong is not None or weak is not None:
+            e = strong if strong is not None else weak  # a long breathless run: let it finish
+        elif back is not None:
+            e = back
+    return s, e
+
+
+def word_bounds(words, s: int, e: int, duration: float | None) -> tuple[float, float]:
+    """A passage's times: a little room either side, never reaching into the next word."""
+    t0, t1 = words[s][0] - PAD_IN, words[e][1] + PAD_OUT
+    if s > 0:
+        t0 = max(t0, min(words[s][0], words[s - 1][1] + 0.05))
+    if e + 1 < len(words):
+        t1 = min(t1, max(words[e][1], words[e + 1][0] - 0.05))
+    return max(0.0, t0), min(duration or t1, t1)
 
 
 def passages_from(reply: dict, ref: dict, con: sqlite3.Connection, prefix: str) -> list[Passage]:
     """Turn the model's choices into passages, checking every id it used and repairing what it can:
     lines in the wrong order are swapped, and a passage that strays into another clip ends with its own."""
     order = {lid: i for i, lid in enumerate(ref["lines"])}
+    words_of: dict[int, list] = {}
+    for row in ref["lines"].values():
+        words_of.setdefault(row["media_id"], []).append(row)
+    words_of = {mid: clip_words(rows) for mid, rows in words_of.items()}
+
+    def text_between(mid: int, t0: float, t1: float) -> str:
+        return " ".join(w[2] for w in words_of[mid] if w[0] >= t0 - 0.01 and w[1] <= t1 + 0.01)
+
     out = []
     for k, p in enumerate(reply.get("passages") or []):
         a, b = str(p.get("start", "")).strip(), str(p.get("end", "")).strip() or str(p.get("start", "")).strip()
@@ -185,16 +278,25 @@ def passages_from(reply: dict, ref: dict, con: sqlite3.Connection, prefix: str) 
         media_id = ref["lines"][a]["media_id"]
         lines = [ref["lines"][i] for i in ids if ref["lines"][i]["media_id"] == media_id]
         m = con.execute("SELECT captured_at, duration, event_id FROM media WHERE id = ?", (media_id,)).fetchone()
-        t0, t1 = _bounds(lines, m["duration"])
-        if t1 - t0 > MAX_PASSAGE:  # keep the beginning of an over-long run, ending on a line
-            while len(lines) > 1 and _bounds(lines, m["duration"])[1] - t0 > MAX_PASSAGE:
-                lines.pop()
-            t0, t1 = _bounds(lines, m["duration"])
+        words = words_of[media_id]
+        first, last = clip_words(lines[:1]), clip_words(lines[-1:])
+        if not words or not first or not last:
+            continue
+        s_ = next(i for i, w in enumerate(words) if w[0] >= first[0][0] - 1e-6)
+        e_ = max(i for i, w in enumerate(words) if w[1] <= last[-1][1] + 1e-6)
+        if e_ < s_:
+            continue
+        s_, e_ = snap(words, s_, e_)
+        if words[e_][1] - words[s_][0] > MAX_PASSAGE:  # keep the beginning of an over-long run, ending on a sentence
+            limit = words[s_][0] + MAX_PASSAGE
+            fits = [j for j in range(s_, e_) if words[j][1] <= limit]
+            e_ = next((j for j in reversed(fits) if _ends(words, j)), fits[-1] if fits else s_)
+        t0, t1 = word_bounds(words, s_, e_, m["duration"])
         show = [ref["clips"][c] for c in dict.fromkeys(str(x).strip() for x in p.get("show") or []) if c in ref["clips"]]
         out.append(Passage(
             f"{prefix}{k + 1}", media_id, round(t0, 3), round(t1, 3), m["captured_at"], m["event_id"],
             (p.get("topic") or "").strip()[:60], (p.get("summary") or "").strip()[:300], int(min(5, max(1, p.get("rating") or 3))),
-            " ".join(l["text"].strip() for l in lines), [s for s in show if s != media_id][:3]))
+            text_between(media_id, t0, t1), [x for x in show if x != media_id][:3]))
     # Passages that follow straight on from each other in one clip are one passage: models like to
     # slice a single explanation into pieces, and played apart the pieces repeat each other.
     out.sort(key=lambda p: (p.media_id, p.src_in))
@@ -203,7 +305,7 @@ def passages_from(reply: dict, ref: dict, con: sqlite3.Connection, prefix: str) 
         q = joined[-1] if joined else None
         if q and q.media_id == p.media_id and p.src_in - q.src_out <= 2.5 and p.src_out - q.src_in <= MAX_PASSAGE:
             q.src_out = max(q.src_out, p.src_out)
-            q.text = f"{q.text} {p.text}" if p.text not in q.text else q.text
+            q.text = text_between(q.media_id, q.src_in, q.src_out)
             q.rating = max(q.rating, p.rating)
             q.show = list(dict.fromkeys(q.show + p.show))[:4]
             if p.summary and p.summary not in q.summary:
@@ -246,7 +348,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     """Both passes. Parts already read with the same content are not asked about again."""
     ep = llm.endpoint(settings, "planner")
     think = settings.get("planner_think")
-    parts, ref = material(con)
+    parts, ref = material(con, CLOUD_PART_CHARS if ep.provider == "claude" else PART_CHARS)
     if not parts:
         raise ValueError("Nothing was said in the footage, so there is no script to write. Choose 'Highlights' instead.")
     salt = RULES_VERSION + ep.model + brief
@@ -285,21 +387,53 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     budget = speech_minutes(settings) * 60
     listing = "\n".join(scenes) + "\n\nPASSAGES\n" + "\n".join(
         f"{p.id} | {datetime.fromisoformat(p.when):%H:%M} | {p.seconds:.0f}s | rating {p.rating} | {p.topic} | {p.summary}" for p in candidates)
-    digest = hashlib.sha1((salt + listing + f"{settings['target_minutes']}|{budget:.0f}").encode()).hexdigest()
+    digest = hashlib.sha1((salt + FILM_VERSION + listing + f"{settings['target_minutes']}|{budget:.0f}").encode()).hexdigest()
     film = _stored(con, "film", digest)
     problem = ""
     if film is None:
         try:
             film = _ask(ep, FILM_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), speech=budget / 60), listing, FILM_SCHEMA,
-                        max_tokens=1500 + 8 * len(candidates), num_ctx=min(65536, 6144 + len(listing) // 2), think=think)
+                        max_tokens=2500 + 10 * len(candidates), num_ctx=min(65536, 6144 + len(listing) // 2), think=think)
             _store(con, "film", digest, film)
         except Exception as exc:
             failed += 1
             problem = f"The script could not be written ({type(exc).__name__}: {exc}); the best passages were used in the order they were filmed."
-            film = {"outline": "", "script": [], "chapters": []}
+            film = {"outline": "", "script": [], "chapters": [], "approach": "", "reasons": []}
+    # Models often write a script well short of the time. Show it its draft and ask it to build
+    # the story out, so what fills the film is still its choice, with its reasons.
+    draft = [by_id[i] for i in dict.fromkeys(str(x).strip() for x in film.get("script") or []) if i in by_id]
+    have = sum(p.seconds for p in draft)
+    if draft and have < 0.8 * budget:
+        more_digest = hashlib.sha1((digest + "|more").encode()).hexdigest()
+        longer = _stored(con, "film:more", more_digest)
+        if longer is None:
+            ask_more = (f"{listing}\n\nYOUR DRAFT SCRIPT: {', '.join(p.id for p in draft)}\nIt has {have / 60:.1f} minutes of passages; "
+                        f"the film needs about {budget / 60:.0f} minutes. Build the story out: add passages that take the viewer to more of "
+                        "the places, or let an explanation or reaction land, keeping the shape of your draft (replace a passage only for a "
+                        "clearly better one). Reply in full again: approach, outline, the whole script in order, a reason for every passage, chapters.")
+            if note:
+                note(f"The draft has {have / 60:.1f} of {budget / 60:.0f} minutes: asking for more")
+            try:
+                longer = _ask(ep, FILM_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), speech=budget / 60), ask_more, FILM_SCHEMA,
+                              max_tokens=2500 + 10 * len(candidates), num_ctx=min(65536, 6144 + len(ask_more) // 2), think=think)
+                _store(con, "film:more", more_digest, longer)
+            except Exception:
+                failed += 1
+                longer = None
+        if longer and sum(by_id[i].seconds for i in dict.fromkeys(str(x).strip() for x in longer.get("script") or []) if i in by_id) > have:
+            film = longer
     chosen = settle([by_id[i] for i in dict.fromkeys(str(x).strip() for x in film.get("script") or []) if i in by_id], candidates, budget)
     chapters = [{"at": c["at"], "title": c["title"]} for c in film.get("chapters") or [] if c.get("at") in {p.id for p in chosen}]
-    result = {"outline": film.get("outline") or "", "chapters": chapters, "passages": [asdict(p) for p in chosen],
+    chosen_ids = {p.id for p in chosen}
+    picked = [str(x).strip() for x in film.get("script") or []]
+    reasons = {str(r.get("id", "")).strip(): (r.get("why") or "").strip() for r in film.get("reasons") or [] if r.get("why")}
+    for p in chosen:  # passages added to fill the time were not the model's choice
+        if p.id not in picked:
+            reasons[p.id] = "Added to fill the film's time: one of the best-rated passages left over, placed where it happened."
+    result = {"outline": film.get("outline") or "", "approach": film.get("approach") or "", "chapters": chapters,
+              "passages": [asdict(p) for p in chosen], "reasons": {k: v for k, v in reasons.items() if k in chosen_ids},
+              "scenes": scenes, "considered": [{"id": p.id, "topic": p.topic, "summary": p.summary, "rating": p.rating, "seconds": round(p.seconds, 1),
+                                                "when": p.when, "chosen": p.id in chosen_ids} for p in candidates],
               "problem": problem, "failed": failed, "parts": len(parts), "candidates": len(candidates), "model": ep.model}
     con.execute("INSERT OR REPLACE INTO script_ai (key, digest, data) VALUES ('script', '', ?)", (json.dumps(result),))
     con.commit()
@@ -316,7 +450,7 @@ def settle(script: list[Passage], candidates: list[Passage], budget: float) -> l
     script = list(script)
     while sum(p.seconds for p in script) > budget * 1.15 and len(script) > 1:
         script.remove(min(script, key=lambda p: (p.rating, -p.seconds)))
-    if sum(p.seconds for p in script) < budget * 0.6:
+    if sum(p.seconds for p in script) < budget * 0.85:
         for p in sorted((c for c in candidates if c not in script), key=lambda c: (-c.rating, c.seconds)):
             if p.rating < 3 or sum(q.seconds for q in script) + p.seconds > budget:
                 continue

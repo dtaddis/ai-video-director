@@ -40,6 +40,7 @@ class Shot:
     # path, kind, media_id, width, height, fps, media_duration, src_in, and `at` / `frames`
     # (where in this shot it starts, and for how long, in frames).
     covers: list = field(default_factory=list)
+    quiet: bool = False  # its own sound would cut someone off: only the music plays
 
 
 # ---------------------------------------------------------------- output choices
@@ -116,6 +117,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
         n = round(float(proj.settings["start_card_seconds"]) * fps)
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "start", size)), 0.0, n, at))
         at += n
+    quiet = edit.quiet_ids(con, rows)
     cover_media = {}
     wanted = {cv["media_id"] for r in rows for cv in edit.covers_of(r)}
     if wanted:
@@ -134,7 +136,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
                            "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length})
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
                           r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"],
-                          covers=covers))
+                          covers=covers, quiet=r["id"] in quiet))
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
@@ -256,7 +258,7 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
         t0, t1 = s.start / fps, (s.start + s.frames) / fps
         if s.role == "talk":
             talk.append((t0, t1))
-        if s.has_audio:
+        if s.has_audio and not s.quiet:
             seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
             gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_cut_db=6.0) if s.role == "talk" else broll_gain
             nxt = shots[i + 1] if i + 1 < len(shots) else None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import shutil
 import subprocess
 import sys
@@ -161,6 +162,8 @@ class Settings(BaseModel):
     telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
     story_share: float | None = None  # in a story, the share of the film that is people speaking
     planner_model: str | None = None
+    planner_provider: str | None = None  # 'local' | 'claude'
+    cloud_model: str | None = None
 
 
 class SplitRequest(BaseModel):
@@ -168,6 +171,10 @@ class SplitRequest(BaseModel):
     move: list[int]  # faces that are someone else
     keep: list[int] = []  # faces you saw and left: they are this person
     name: str | None = None  # who the others are; empty for someone not yet named
+
+
+class CloudKey(BaseModel):
+    key: str | None = None
 
 
 class CoverRemove(BaseModel):
@@ -858,6 +865,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
     def edit_payload(c) -> dict:
         rows = edit.load(c)
+        quiet = edit.quiet_ids(c, rows)
         items = []
         for r in rows:
             middle = (r["src_in"] + r["src_out"]) / 2 if r["kind"] == "video" else 0.0
@@ -867,6 +875,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
                 "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
+                "quiet": r["id"] in quiet,
             })
         p = proj()
         keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
@@ -882,7 +891,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     return next((it["id"] for it in items if it["media_id"] == pas.media_id and it["role"] == "talk"
                                  and min(it["src_out"], pas.src_out) - max(it["src_in"], pas.src_in) > 0.5 * pas.seconds), None)
                 by_id = {pas.id: pas for pas in s["passages"]}
-                written = {"outline": s["outline"], "model": s.get("model"), "problem": s.get("problem"),
+                written = {"outline": s["outline"], "approach": s.get("approach", ""), "model": s.get("model"), "problem": s.get("problem"),
                            "chapters": [{"title": ch["title"], "item": item_for(by_id[ch["at"]])} for ch in s["chapters"] if ch["at"] in by_id],
                            "passages": [{"topic": pas.topic, "summary": pas.summary, "text": pas.text, "seconds": pas.seconds,
                                          "rating": pas.rating, "when": pas.when, "item": item_for(pas)} for pas in s["passages"]]}
@@ -895,6 +904,66 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         out = edit_payload(c)
         c.close()
         return out
+
+    @app.get("/api/script/full")
+    def full_script():
+        """The film as a script, shot by shot: what is said, what is seen, where it cuts away, and
+        why the planning model put each passage where it is. Read from the edit as it stands now,
+        so your own changes on the timeline show too."""
+        from . import understand
+
+        p = proj()
+        c = con()
+        try:
+            rows = edit.load(c)
+            quiet = edit.quiet_ids(c, rows)
+            written = script_mod.load(c) if p.settings.get("telling") == "story" else None
+            described = understand.for_media(c)
+            lines: dict[int, list] = {}
+            for s in c.execute("SELECT * FROM speech ORDER BY media_id, t0"):
+                if (s["no_speech_prob"] or 0) <= 0.6 and (s["avg_logprob"] or 0) >= -1.0:
+                    lines.setdefault(s["media_id"], []).append(s)
+            words: dict[int, list] = {}
+
+            def said(mid: int, a: float, b: float) -> str:
+                if mid not in words:
+                    words[mid] = script_mod.clip_words(lines.get(mid, []))
+                return " ".join(w[2] for w in words[mid] if w[1] > a + 0.05 and w[0] < b - 0.05)
+
+            def shows(mid: int, a: float, b: float) -> str:
+                d = described.get(mid)
+                if not d:
+                    return ""
+                part = max(d["parts"], key=lambda q: min(b, q["t1"] or b) - max(a, q["t0"] or 0), default=None)
+                return ((part or {}).get("summary") or d["summary"] or "").strip()
+
+            passages = written["passages"] if written else []
+            reasons = (written or {}).get("reasons") or {}
+            chapter_at = {ch["at"]: ch["title"] for ch in (written or {}).get("chapters", [])}
+            at = float(p.settings["start_card_seconds"]) if rows and p.settings.get("start_card") else 0.0
+            shots = []
+            for r in rows:
+                length = r["src_out"] - r["src_in"]
+                pas = next((q for q in passages if q.media_id == r["media_id"] and r["role"] == "talk"
+                            and min(r["src_out"], q.src_out) - max(r["src_in"], q.src_in) > 0.5 * q.seconds), None)
+                shot = {"id": r["id"], "at": round(at, 2), "seconds": round(length, 2), "role": r["role"], "kind": r["kind"],
+                        "media_id": r["media_id"], "name": Path(r["path"]).name, "when": r["captured_at"], "src_in": r["src_in"],
+                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet,
+                        "shows": shows(r["media_id"], r["src_in"], r["src_out"]),
+                        "said": said(r["media_id"], r["src_in"], r["src_out"]) if r["kind"] == "video" else "",
+                        "chapter": chapter_at.get(pas.id) if pas else None,
+                        "passage": {"id": pas.id, "topic": pas.topic, "summary": pas.summary, "rating": pas.rating,
+                                    "why": reasons.get(pas.id, "")} if pas else None,
+                        "covers": [{"at": cv["at"], "seconds": round(cv["src_out"] - cv["src_in"], 2), "media_id": cv["media_id"],
+                                    "shows": shows(cv["media_id"], cv["src_in"], cv["src_out"])} for cv in edit.covers_of(r)]}
+                shots.append(shot)
+                at += length
+            head = {"model": written.get("model"), "outline": written.get("outline", ""), "approach": written.get("approach", ""),
+                    "scenes": written.get("scenes", []), "considered": written.get("considered", []), "problem": written.get("problem", ""),
+                    "parts": written.get("parts"), "candidates": written.get("candidates")} if written else None
+            return {"title": p.name, "telling": p.settings.get("telling") or "highlights", "seconds": round(at, 2), "script": head, "shots": shots}
+        finally:
+            c.close()
 
     @app.post("/api/edit/build")
     def build_edit(body: BuildRequest):
@@ -933,7 +1002,21 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     @app.get("/api/models")
     def models():
         """The planning models this computer has, for choosing one."""
-        return {"models": llm.local_models(proj().settings), "current": proj().settings["planner_model"]}
+        st = proj().settings
+        return {"models": llm.local_models(st), "current": st["planner_model"],
+                "cloud": [{"id": m, "name": n, "about": a} for m, n, a in llm.CLOUD_MODELS],
+                "provider": st.get("planner_provider") or "local", "cloud_model": st.get("cloud_model") or llm.CLOUD_MODELS[0][0],
+                # Whether a key is to hand; never the key itself.
+                "key": "saved" if llm.cloud_key() else "environment" if os.environ.get("ANTHROPIC_API_KEY") else None}
+
+    @app.post("/api/cloud/key")
+    def cloud_key(body: CloudKey):
+        """Keep an Anthropic API key in your user folder (not in the project), or forget it."""
+        key = (body.key or "").strip()
+        if key and (len(key) > 300 or not key.isprintable() or " " in key):
+            raise HTTPException(400, "That does not look like an API key.")
+        llm.save_cloud_key(key or None)
+        return {"key": "saved" if key else None}
 
     @app.post("/api/edit/covers")
     def edit_covers(body: CoverRemove):
@@ -1008,7 +1091,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         changed = body.model_dump(exclude_unset=True)
         allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
                    "highlights_period": ("day", "week", "month", "year"), "frame_rate": (24, 25, 30, 50, 60),
-                   "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story")}
+                   "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story"), "planner_provider": ("local", "claude"),
+                   "cloud_model": tuple(m for m, *_ in llm.CLOUD_MODELS)}
         if "planner_model" in changed and not (0 < len((changed["planner_model"] or "").strip()) <= 100):
             raise HTTPException(400, "Choose a planning model.")
         limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
@@ -1069,8 +1153,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         info.update(described=s["described"], describe_pending=s["describe_pending"],
                     events=c.execute("SELECT COUNT(*) FROM events_ai").fetchone()[0],
                     voices=c.execute("SELECT COUNT(*) FROM voices").fetchone()[0],
-                    vision_model=p.settings["vision_model"], planner_model=p.settings["planner_model"],
-                    planner_elsewhere=bool(p.settings.get("planner_url")))
+                    vision_model=p.settings["vision_model"],
+                    planner_model=(p.settings.get("cloud_model") or llm.CLOUD_MODELS[0][0]) if p.settings.get("planner_provider") == "claude" else p.settings["planner_model"],
+                    planner_elsewhere=bool(p.settings.get("planner_url")) or p.settings.get("planner_provider") == "claude")
         c.close()
         return info
 

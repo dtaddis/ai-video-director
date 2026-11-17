@@ -1162,19 +1162,58 @@ async function renderFilm() {
   pollSmart();
 }
 
-// Which installed model plans the film. Bigger models judge better and take longer.
+// Who plans the film: a model on this computer (the default, nothing leaves it), or Claude in the
+// cloud, which reads the words only: transcripts, descriptions written here, dates and your notes.
+const CLOUD_WARNING = 'Planning with Claude sends text to Anthropic: every word transcribed from your videos, the descriptions this computer wrote of your clips and photos, file names, dates, the names you gave people, and your notes about the film. '
+  + 'No photo, video, frame or sound is ever sent: watching stays on this computer. Anthropic charges your account for each Direct; answers are remembered, so running it again costs nothing unless something changed.';
+
 function plannerPicker(set, save) {
-  const select = h('select', { 'aria-label': 'Planning model', style: 'max-width:420px', onchange: e => save({ planner_model: e.target.value }) },
-    h('option', { value: set.planner_model, selected: true }, set.planner_model));
-  api('/api/models').then(({ models }) => {
-    if (!models.length) return;
-    const names = models.map(m => m.name);
-    if (!names.includes(set.planner_model)) models.unshift({ name: set.planner_model, gb: null });
-    select.replaceChildren(...models.map(m => h('option', { value: m.name, selected: m.name === set.planner_model },
-      m.gb ? `${m.name} (${m.gb} GB)` : m.name)));
+  const cloud = set.planner_provider === 'claude';
+  const where = h('select', { 'aria-label': 'Where the film is planned', style: 'max-width:420px', onchange: async e => {
+    if (e.target.value === 'claude') {
+      const ok = await ask(CLOUD_WARNING, ['Use Claude', 'Cancel']);
+      if (!ok) { e.target.value = 'local'; return; }
+    }
+    save({ planner_provider: e.target.value }).then(() => show('setup'));
+  } },
+    h('option', { value: 'local', selected: !cloud }, 'On this computer (private: nothing leaves it)'),
+    h('option', { value: 'claude', selected: cloud }, 'Claude, in the cloud (reads the words only, never the pictures)'));
+  const field = h('label', { class: 'field', style: 'margin-bottom:0' }, 'Who plans the film', where);
+  const more = h('div', {});
+  if (!cloud) {
+    const select = h('select', { 'aria-label': 'Planning model', style: 'max-width:420px', onchange: e => save({ planner_model: e.target.value }) },
+      h('option', { value: set.planner_model, selected: true }, set.planner_model));
+    api('/api/models').then(({ models }) => {
+      if (!models.length) return;
+      const names = models.map(m => m.name);
+      if (!names.includes(set.planner_model)) models.unshift({ name: set.planner_model, gb: null });
+      select.replaceChildren(...models.map(m => h('option', { value: m.name, selected: m.name === set.planner_model },
+        m.gb ? `${m.name} (${m.gb} GB)` : m.name)));
+    }).catch(() => {});
+    more.append(h('label', { class: 'field', style: 'margin:10px 0 0' }, 'Planning model', select,
+      h('span', { class: 'dim small' }, 'Reads the descriptions and what was said, and directs the film. A larger model (qwen3:30b, for example) makes better choices if your computer has the memory.')));
+    return h('div', {}, field, more);
+  }
+  more.append(h('p', { class: 'small', style: 'margin:8px 0' }, h('b', {}, 'Sent to Anthropic: '), 'transcripts, descriptions, file names, dates, names and your notes. ',
+    h('b', {}, 'Never sent: '), 'photos, video, frames or sound.'));
+  const status = h('span', { class: 'dim small' }, '');
+  const keyIn = h('input', { type: 'password', autocomplete: 'off', placeholder: 'Paste an Anthropic API key', style: 'width:280px', 'aria-label': 'Anthropic API key' });
+  const showKey = k => { status.textContent = k === 'saved' ? 'A key is saved in your user folder (not in the project).' : k === 'environment' ? 'Using the ANTHROPIC_API_KEY set on this computer.' : 'No key saved. Paste one, set ANTHROPIC_API_KEY, or sign in with `ant auth login`.'; };
+  const modelSel = h('select', { 'aria-label': 'Claude model', style: 'max-width:420px', onchange: e => save({ cloud_model: e.target.value }) });
+  api('/api/models').then(m => {
+    modelSel.replaceChildren(...m.cloud.map(c => h('option', { value: c.id, selected: c.id === m.cloud_model }, `${c.name}: ${c.about}`)));
+    showKey(m.key);
   }).catch(() => {});
-  return h('label', { class: 'field', style: 'margin-bottom:0' }, 'Planning model', select,
-    h('span', { class: 'dim small' }, 'Reads the descriptions and what was said, and directs the film. A larger model (qwen3:30b, for example) makes better choices if your computer has the memory; it runs on this computer either way.'));
+  more.append(
+    h('label', { class: 'field', style: 'margin:6px 0 0' }, 'Claude model', modelSel),
+    h('div', { class: 'toolbar', style: 'margin:8px 0 0' }, keyIn,
+      h('button', { onclick: async () => {
+        try { showKey((await api('/api/cloud/key', { key: keyIn.value })).key); keyIn.value = ''; } catch (err) { toast(err.message); }
+      } }, 'Save key'),
+      h('button', { onclick: async () => { try { showKey((await api('/api/cloud/key', { key: null })).key); } catch (err) { toast(err.message); } } }, 'Forget key')),
+    status,
+    h('p', { class: 'dim small', style: 'margin:6px 0 0' }, 'Claude reads all of what was said at once, so it can build the story across the whole trip. Watching the footage still happens on this computer.'));
+  return h('div', {}, field, more);
 }
 
 // The script of a film told through what is said: its outline, chapters and passages in order.
@@ -1191,12 +1230,86 @@ function scriptCard(sc) {
       h('details', {}, h('summary', { class: 'dim small' }, 'What is said'), h('div', { class: 'small quote' }, `“${p.text}”`)),
       item ? h('button', { class: 'small', onclick: () => openTrim(item) }, 'Open') : null));
   }
-  return h('div', { class: 'card' }, h('h2', {}, 'The script'),
+  return h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-top:0' }, h('h2', { style: 'margin:0;flex:1' }, 'The script'),
+      h('button', { class: 'primary', onclick: openFullScript }, 'Open the full script')),
+    sc.approach ? h('details', {}, h('summary', {}, 'How it went about it'), h('p', {}, sc.approach)) : null,
     sc.outline ? h('p', {}, sc.outline) : null,
     sc.problem ? h('p', { class: 'small', style: 'color:var(--bad)' }, sc.problem) : null,
     h('p', { class: 'dim small' }, `${sc.passages.length} passages, ${fmtDur(sc.passages.reduce((s, p) => s + p.seconds, 0))} of speech, chosen by ${sc.model || 'the planning model'}. `,
       'Take a passage out on the Timeline and it is not used again when you rebuild.'),
     list);
+}
+
+// The whole film as a script: every shot in order with what is said and seen, where it cuts
+// away, and the planning model's reasons. Read from the edit as it is now, your changes included.
+async function openFullScript() {
+  let d;
+  try { d = await api('/api/script/full'); } catch (err) { toast(err.message); return; }
+  const sc = d.script;
+  const close = () => { box.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = e => { if (e.key === 'Escape') close(); };
+  const goTo = shot => {
+    close();
+    TL.sel = shot.id;
+    TLP.t = d.shots.slice(0, d.shots.indexOf(shot)).reduce((s, x) => s + x.seconds, 0);
+    show('timeline');
+  };
+  const ROLE = { talk: 'Speech', broll: 'Pictures over music', photo: 'Photo' };
+  const lines = [];  // the same script as plain text, to save
+  lines.push(d.title, `${fmtDur(d.seconds)}, ${d.shots.length} shots`, '');
+  const plan = [];
+  if (sc) {
+    if (sc.approach) { plan.push(h('h3', {}, 'How it went about it'), h('p', {}, sc.approach)); lines.push('HOW IT WENT ABOUT IT', sc.approach, ''); }
+    if (sc.outline) { plan.push(h('h3', {}, 'The story'), h('p', {}, sc.outline)); lines.push('THE STORY', sc.outline, ''); }
+    if (sc.problem) plan.push(h('p', { style: 'color:var(--bad)' }, sc.problem));
+    if (sc.scenes && sc.scenes.length) plan.push(h('details', {}, h('summary', {}, `What it read: ${sc.parts} parts of the footage, in the order it was filmed`),
+      h('ol', { class: 'small' }, ...sc.scenes.map(s => h('li', {}, s.replace(/^Part \d+: /, ''))))));
+    if (sc.considered && sc.considered.length) {
+      const used = sc.considered.filter(c => c.chosen).length;
+      plan.push(h('details', {}, h('summary', {}, `Passages it considered: ${sc.considered.length}, of which ${used} are in the film`),
+        h('table', { class: 'considered small' }, h('tr', {}, h('th', {}, ''), h('th', {}, 'Rating'), h('th', {}, 'Length'), h('th', {}, 'What it is')),
+          ...sc.considered.map(c => h('tr', { class: c.chosen ? 'chosen' : '' },
+            h('td', {}, c.chosen ? '✓' : ''), h('td', {}, '★'.repeat(c.rating)), h('td', {}, fmtSecs(c.seconds)),
+            h('td', {}, h('b', {}, c.topic), ` ${c.summary}`))))));
+    }
+    plan.push(h('p', { class: 'dim small' }, `Planned by ${sc.model || 'the planning model'}.`));
+  } else if (S.project.settings.story) {
+    plan.push(h('h3', {}, 'The story'), h('p', {}, S.project.settings.story));
+  }
+  const list = h('div', { class: 'fs-shots' });
+  lines.push('THE SCRIPT', '');
+  for (const s of d.shots) {
+    if (s.chapter) { list.append(h('h3', { class: 'fs-chapter' }, s.chapter)); lines.push('', s.chapter.toUpperCase(), ''); }
+    const head = [ROLE[s.role] || s.role, s.passage ? s.passage.topic : null, fmtSecs(s.seconds)].filter(Boolean).join(' · ');
+    const body = h('div', { class: 'fs-body' }, h('div', { class: 'fs-head' }, head,
+      s.manual ? h('span', { class: 'dim' }, ' · placed by you') : null,
+      s.quiet ? h('span', { class: 'dim' }, ' · music only, as its own sound would cut someone off') : null));
+    lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}`);
+    if (s.passage && s.passage.why) { body.append(h('div', { class: 'fs-why' }, `Why here: ${s.passage.why}`)); lines.push(`        Why here: ${s.passage.why}`); }
+    if (s.role === 'talk' && s.said) { body.append(h('div', { class: 'fs-said' }, `“${s.said}”`)); lines.push(`        "${s.said}"`); }
+    if (s.shows) { body.append(h('div', { class: 'fs-shows' }, `Seen: ${s.shows}`)); lines.push(`        Seen: ${s.shows}`); }
+    if (s.role !== 'talk' && s.said && !s.quiet) { body.append(h('div', { class: 'fs-shows' }, `Heard under the music: “${s.said}”`)); }
+    for (const cv of s.covers) {
+      body.append(h('div', { class: 'fs-cover' }, `↳ at ${fmtClock(cv.at)}, cuts away for ${fmtSecs(cv.seconds)} while the words carry on`, cv.shows ? `: ${cv.shows}` : ''));
+      lines.push(`        -> at ${fmtClock(cv.at)} cut away for ${fmtSecs(cv.seconds)}${cv.shows ? `: ${cv.shows}` : ''}`);
+    }
+    list.append(h('div', { class: `fs-shot ${s.role}` },
+      h('button', { class: 'fs-time', title: 'Show this shot on the Timeline', onclick: () => goTo(s) }, fmtClock(s.at)), body));
+  }
+  const save = () => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain' })), download: `${d.title} - script.txt` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const box = h('div', { class: 'modal', onclick: e => { if (e.target === box) close(); } },
+    h('div', { class: 'modal-box wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'The full script' },
+      h('div', { class: 'toolbar', style: 'margin-top:0' }, h('h2', { style: 'margin:0;flex:1' }, `The full script · ${fmtDur(d.seconds)}`),
+        h('button', { onclick: save }, 'Save as text'), h('button', { onclick: close, 'aria-label': 'Close' }, '✕')),
+      ...plan, h('h3', {}, 'Shot by shot'),
+      h('p', { class: 'dim small' }, 'Click a time to see that shot on the Timeline.'), list));
+  document.body.append(box);
+  document.addEventListener('keydown', onKey);
+  box.querySelector('button').focus();
 }
 
 function drawFilm(page) {
@@ -1222,7 +1335,8 @@ function drawFilm(page) {
   page.append(
     h('div', { class: 'card' }, h('h2', {}, 'Watch and export'),
       music ? null : h('p', { class: 'dim small', style: 'margin-top:0' }, 'No music has been added yet, so the film will only have the sound of the clips. Add tracks in the Project tab.'),
-      h('div', { id: 'renderBox' }), h('div', { id: 'exportInfo', class: 'dim small', style: 'margin-top:8px' })));
+      h('div', { id: 'renderBox' }), h('div', { id: 'exportInfo', class: 'dim small', style: 'margin-top:8px' }),
+      F.data.script && F.data.script.passages.length ? null : h('button', { style: 'margin-top:10px', onclick: openFullScript }, 'Read it as a script, shot by shot')));
   const sc = F.data.script;
   if (sc && sc.passages.length) page.append(scriptCard(sc));
   // Chapters: the script's where there is one, else the events the director named, else months.
@@ -1279,7 +1393,7 @@ function drawSmart(r) {
   if (!box) return;
   const total = r.described + r.describe_pending;
   const where = r.planner_elsewhere
-    ? 'Clips and photos are watched on this computer. The planning step sends text (descriptions and transcripts, no pictures) to the service you configured.'
+    ? 'Clips and photos are watched on this computer. Planning sends text only (descriptions and transcripts, never pictures) to ' + (S.project.settings.planner_provider === 'claude' ? 'Anthropic.' : 'the service you configured.')
     : 'Everything runs on this computer.';
   const facts = `${num(r.described)} of ${num(total)} clips and photos described · ${num(r.events)} events read · ${num(r.voices)} voices found`;
   const steps = (r.stages || []).map(st => h('li', { class: st.state }, st.state === 'done' ? '✓ ' : st.state === 'now' ? '● ' : '○ ', st.label));
@@ -1556,7 +1670,7 @@ function tlpLevels(it) {
   const val = (k, d) => (Number.isFinite(+set[k]) && set[k] !== null && set[k] !== '' ? +set[k] : d);
   const gain = db => Math.max(0, Math.min(1, Math.pow(10, db / 20)));
   const talk = it.role === 'talk';
-  return { clip: talk ? 1 : gain(val('broll_gain_db', -20)),
+  return { clip: talk ? 1 : it.quiet ? 0 : gain(val('broll_gain_db', -20)),
     music: gain(val('music_db', -24) - val('speech_db', -18) + (talk ? val('duck_db', -14) : 0)) };
 }
 
@@ -1792,7 +1906,7 @@ function drawTimeline(page) {
   items.forEach((it, i) => {
     track.append(h('div', { class: `tl-clip ${it.role} ${it.manual ? 'locked' : ''} ${it.id === TL.sel ? 'sel' : ''}`, dataset: { i },
       style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
-      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}` },
+      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}` },
       h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
       ...(it.covers || []).map(cv => h('b', { class: 'tl-cover', title: 'Cutaway: these pictures are shown while the words carry on',
         style: `left:${x(cv.at)}px;width:${Math.max(2, x(cv.src_out - cv.src_in))}px;background-image:url("/api/quickthumb/${cv.media_id}")` })),

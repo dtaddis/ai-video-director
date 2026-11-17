@@ -250,3 +250,18 @@ ol.script button { margin-top: 4px; }
 .facegrid input { position: absolute; left: 6px; top: 6px; }
 .facegrid input:checked + img { border-color: var(--bad); opacity: .8; }
 .facegrid .look { font-size: 10px; color: var(--dim); text-align: center; }
+.modal-box.wide { width: min(920px, 94vw); max-height: 88vh; overflow: auto; }
+.modal-box h3 { margin: 18px 0 6px; }
+.fs-shots { display: flex; flex-direction: column; gap: 2px; }
+.fs-shot { display: flex; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+.fs-shot.talk .fs-head { color: var(--accent); }
+.fs-time { font-variant-numeric: tabular-nums; min-width: 64px; align-self: flex-start; padding: 2px 6px; }
+.fs-body { flex: 1; min-width: 0; }
+.fs-head { font-weight: 600; font-size: 13px; }
+.fs-why { font-style: italic; color: var(--gold); font-size: 13px; margin-top: 2px; }
+.fs-said { white-space: pre-wrap; margin-top: 4px; }
+.fs-shows, .fs-cover { color: var(--dim); font-size: 13px; margin-top: 3px; }
+.fs-chapter { margin: 22px 0 4px; color: var(--accent); }
+table.considered { border-collapse: collapse; width: 100%; }
+table.considered td, table.considered th { text-align: left; padding: 3px 6px; vertical-align: top; border-top: 1px solid var(--line); }
+table.considered tr.chosen td { color: var(--ink); } table.considered tr:not(.chosen) td { color: var(--dim); }

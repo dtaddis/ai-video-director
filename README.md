@@ -22,7 +22,9 @@ across versions.
   you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
 - **Story films** – for a tour, a documentary or a vlog, choose *A story told through what is said*. The planning
   model reads every line spoken, with its exact time, picks whole passages (an explanation from its first word to its
-  last), and writes them into a script with an outline and chapters. Long passages cut away to the pictures being
+  last, moved onto sentence boundaries so nobody is cut off), and writes them into a script with an outline and
+  chapters. Pictures between passages never play a fragment of someone talking: where their own sound would cut
+  someone off, only the music is heard. Long passages cut away to the pictures being
   talked about while the words carry on; pictures over music carry the film from one place to the next.
 - **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Speech
   is brought up to a steady level and the music dips well under it. Events fade in and out; shots within an event
@@ -54,7 +56,9 @@ It opens in your browser and is served only to this computer.
   tick the ones that are someone else and split them off, and the split is remembered.
 - **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. A story
   film shows its script: outline, chapters and each passage with what is said. Then render, or export for Resolve
-  (cutaways go on the track above, so the speaker's shot and sound stay underneath).
+  (cutaways go on the track above, so the speaker's shot and sound stay underneath). *Open the full script* shows the
+  whole film shot by shot (what is said, what is seen, every cutaway) with the planning model's approach, its reason
+  for each passage, and every passage it considered; save it as text if you like.
 - **Timeline** – the film left to right, with zoom. Press *Play* (or Space) to watch it with the music, and click the time
   ruler to jump. Drag a shot to slide it earlier or later, drag its ends to trim,
   click it to lock or remove it. *Rebuild* refills the film around your changes and never brings back what you removed.
@@ -78,6 +82,14 @@ Photos, frames and audio are only ever given to models running on this computer.
 any other address unless you switch that on yourself. The planning step uses text only (descriptions and transcripts);
 it also runs locally by default, and can be pointed at any OpenAI-compatible service with `planner_url` in the
 project's settings if you prefer a larger model and accept that text leaving your machine.
+
+**Planning with Claude (optional).** In the Project tab, *Who plans the film* can be set to Claude. The app asks
+first, then sends Anthropic the words only: transcripts, the descriptions this computer wrote, file names, dates,
+the names you gave people and your notes. No photo, video, frame or sound is ever sent; watching stays local.
+Claude reads the whole of a long trip at once, so it can build the story across all of it. It needs Anthropic's
+Python package (`uv add anthropic`) and an API key: paste one in the Project tab (kept in `~/.config/avd`, never in a
+project), set `ANTHROPIC_API_KEY`, or sign in with `ant auth login`. Anthropic charges your account; answers are
+remembered, so running Direct again costs nothing unless something changed.
 
 ## Requirements and models
 
