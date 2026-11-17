@@ -114,7 +114,16 @@ def test_render_makes_a_playable_film(film, tmp_path):
     assert result["seconds"] == pytest.approx(30, abs=3.0) and seen[-1] == pytest.approx(1.0)
     assert (proj.root / "output" / "card-end.png").is_file()
     sound, bed = render.mix(*render.timeline(con, proj, proj.root / "output"), proj)
-    assert np.abs(bed).max() > 0.1 and len(sound) == len(bed)
+    assert np.abs(bed).max() > 0.03 and len(sound) == len(bed)
+    # The music sits at its target level, well under where speech is brought to.
+    shots_, _ = render.timeline(con, proj, proj.root / "output")
+    talk_ = next(s for s in shots_ if s.role == "talk")
+    a0, a1 = int(talk_.start / 30 * audio.SR), int((talk_.start + talk_.frames) / 30 * audio.SR)
+    quiet = max((s for s in shots_ if s.role == "photo"), key=lambda s: s.frames)
+    q0 = int(quiet.start / 30 * audio.SR)
+    assert audio.loudness_db(bed[q0:q0 + audio.SR]) == pytest.approx(proj.settings["music_db"], abs=3)
+    assert audio.loudness_db(bed[a0 + audio.SR // 2:a1 - audio.SR // 2]) < proj.settings["music_db"] - 10  # dipped under speech
+    assert audio.loudness_db((sound - bed)[a0:a1]) == pytest.approx(proj.settings["speech_db"], abs=3)  # speech brought up
     # The music dips while someone is speaking.
     shots, _ = render.timeline(con, proj, proj.root / "output")
     talk = next(s for s in shots if s.role == "talk")
@@ -128,7 +137,7 @@ def test_fcpxml_references_every_shot(film):
     result = fcpxml.export(con, proj, proj.root / "output")
     root = ET.parse(result["fcpxml"]).getroot()
     spine = root.find("./library/event/project/sequence/spine")
-    shots, total = render.timeline(con, proj, proj.root / "output")
+    shots, total = render.timeline(con, proj, proj.root / "output", transitions=False)  # an editing timeline is plain cuts
     assert len(list(spine)) == len(shots) == result["shots"]
 
     def seconds(text: str) -> float:

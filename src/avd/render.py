@@ -31,6 +31,11 @@ class Shot:
     width: int | None = None
     height: int | None = None
     media_duration: float | None = None
+    event_id: int | None = None
+    when: str | None = None
+    fade_in: int = 0  # frames fading up from black
+    fade_out: int = 0  # frames fading down to black
+    xfade: int = 0  # frames this shot overlaps the one before it in a cross-fade
 
 
 # ---------------------------------------------------------------- output choices
@@ -95,7 +100,8 @@ def card_text(proj: Project, which: str) -> str:
     return f"Welcome to {proj.name}" if which == "start" else f"Thanks for watching {proj.name}"
 
 
-def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[int, int] | None = None) -> tuple[list[Shot], int]:
+def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[int, int] | None = None,
+             transitions: bool = True) -> tuple[list[Shot], int]:
     """The edit as shots on a frame grid, with the title cards you switched on. Returns (shots, total frames)."""
     fps = int(proj.settings["frame_rate"])
     size = size or output_size(proj.settings)
@@ -109,13 +115,14 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
     for r in rows:
         n = max(1, round((r["src_out"] - r["src_in"]) * fps))
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
-                          r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"]))
+                          r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"]))
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "end", size)), 0.0, n, at))
         at += n
-    return shots, at
+    # Without transitions every shot simply follows the last: that is what an editing timeline wants.
+    return shots, (plan_transitions(shots, proj.settings, fps) if transitions else at)
 
 
 # ---------------------------------------------------------------- title cards
@@ -214,23 +221,30 @@ def card_image(con: sqlite3.Connection, proj: Project, out_dir: Path, which: str
 # ---------------------------------------------------------------- sound
 
 def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Returns (full mix, music bed alone), both (n, 2) float32 at 48 kHz. Speech plays
-    at full level with the music dipped beneath it; other video keeps a little of its
-    own sound under the music."""
+    """Returns (full mix, music bed alone), both (n, 2) float32 at 48 kHz.
+
+    Levels are set by ear-style targets rather than fixed gains, because phone speech is
+    often 15 dB quieter than mastered music. Speech is brought up to its target, the music
+    sits at its own lower target and dips well beneath whenever someone is speaking, and
+    other video keeps only a trace of its own sound."""
     fps = int(proj.settings["frame_rate"])
+    st = proj.settings
     n = int(round(total_frames / fps * audio.SR))
     clips = np.zeros((n, 2), dtype=np.float32)
-    broll_gain = audio.db_to_gain(float(proj.settings["broll_gain_db"]))
+    broll_gain = audio.db_to_gain(float(st["broll_gain_db"]))
     talk: list[tuple[float, float]] = []
     for i, s in enumerate(shots):
         t0, t1 = s.start / fps, (s.start + s.frames) / fps
         if s.role == "talk":
             talk.append((t0, t1))
         if s.has_audio:
-            seg = audio.fade_edges(audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps))
+            seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
+            gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_cut_db=6.0) if s.role == "talk" else broll_gain
+            nxt = shots[i + 1] if i + 1 < len(shots) else None
+            seg = audio.fade_edges(seg, max(0.02, max(s.fade_in, s.xfade) / fps), max(0.02, max(s.fade_out, nxt.xfade if nxt else 0) / fps))
             a = int(round(t0 * audio.SR))
             seg = seg[: n - a]
-            clips[a:a + len(seg)] += seg * (1.0 if s.role == "talk" else broll_gain)
+            clips[a:a + len(seg)] += seg * gain
         if progress and i % 10 == 0:
             progress(0.15 * i / max(1, len(shots)), "Mixing sound")
     merged: list[list[float]] = []
@@ -240,12 +254,53 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
         else:
             merged.append([t0, t1])
     bed = audio.music_bed(proj.music, n / audio.SR)
-    bed *= audio.gain_envelope(n, [(a, b) for a, b in merged], audio.db_to_gain(float(proj.settings["duck_db"])))[:, None]
+    if bed.any():
+        bed *= audio.gain_to_reach(bed, float(st["music_db"]), max_boost_db=20.0)
+    bed *= audio.gain_envelope(n, [(a, b) for a, b in merged], audio.db_to_gain(float(st["duck_db"])), ramp=0.5)[:, None]
     fade = min(n // 2, 4 * audio.SR)
     if fade:
         bed[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
-    bed *= 0.8
     return np.clip(clips + bed, -1.0, 1.0), bed
+
+
+def plan_transitions(shots: list[Shot], settings: dict, fps: int) -> int:
+    """Decide where the film fades and cross-fades, and return its new length in frames.
+
+    An event that gets a real sequence (three shots or more) fades up from black at its start
+    and down at its end; neighbouring days that each get a sequence are treated as one chapter,
+    so a week away is not broken up by fades. Within an event, some cuts between shots without
+    speech become cross-fades. Cross-fades overlap two shots, so they shorten the film a little."""
+    from datetime import datetime, timedelta
+
+    body = [s for s in shots if s.kind != "card"]
+    for s in body:
+        s.fade_in = s.fade_out = s.xfade = 0
+    half = round(0.5 * fps)
+    if settings.get("event_fades"):
+        size: dict = {}
+        for s in body:
+            size[s.event_id] = size.get(s.event_id, 0) + 1
+        for a, b in zip(body, body[1:]):
+            if a.event_id == b.event_id:
+                continue
+            both = size[a.event_id] >= 3 and size[b.event_id] >= 3
+            near = a.when and b.when and abs(datetime.fromisoformat(b.when) - datetime.fromisoformat(a.when)) <= timedelta(hours=36)
+            if (size[a.event_id] >= 3 or size[b.event_id] >= 3) and not (both and near):
+                a.fade_out, b.fade_in = min(half, a.frames // 3), min(half, b.frames // 3)
+    share = {"never": 0.0, "sometimes": 0.35, "often": 0.7}.get(settings.get("crossfades"), 0.0)
+    if share:
+        for a, b in zip(body, body[1:]):
+            plain = a.role != "talk" and b.role != "talk" and not a.fade_out and not b.fade_in
+            if a.event_id == b.event_id and plain and min(a.frames, b.frames) >= 2 * fps:
+                # A steady pseudo-random choice, so the same film gets the same cross-fades every time.
+                if ((a.media_id or 0) * 2654435761 + (b.media_id or 0) * 40503) % 1000 < share * 1000:
+                    b.xfade = half
+    at = 0
+    for s in shots:
+        at -= s.xfade
+        s.start = at
+        at += s.frames
+    return at
 
 
 # ---------------------------------------------------------------- pictures
@@ -403,20 +458,35 @@ def render(con: sqlite3.Connection, proj: Project, out: Path, size: tuple[int, i
                 c.mux(packet)
             frame_no += 1
 
+        held: list[np.ndarray] = []  # the end of the last shot, kept back to cross-fade into this one
         for i, s in enumerate(shots):
             if s.kind == "video":
                 frames = video_frames(s.path, s.src_in, s.frames, fps, size)
             else:
                 frames = photo_frames(s.path, s.frames, size, zoom_in=i % 2 == 0, fade=fps if s.kind == "card" else 0)
-            made = 0
+            keep_back = shots[i + 1].xfade if i + 1 < len(shots) else 0
+            incoming, held = held, []
             last = np.zeros((size[1], size[0], 3), dtype=np.uint8)
-            for img in frames:
+            source = iter(frames)
+            for k in range(s.frames):
+                img = next(source, None)
+                if img is None:
+                    img = last  # a source that ran out early holds its last picture
                 last = img
-                put(img)
-                made += 1
-            while made < s.frames:  # a source that ran out early holds its last picture
-                put(last)
-                made += 1
+                level = 1.0
+                if s.fade_in and k < s.fade_in:
+                    level = (k + 1) / (s.fade_in + 1)
+                if s.fade_out and k >= s.frames - s.fade_out:
+                    level = min(level, (s.frames - k) / (s.fade_out + 1))
+                if level < 1.0:
+                    img = (img * level).astype(np.uint8)
+                if k < len(incoming):  # cross-fade: the previous shot's ending gives way to this one
+                    mix_in = (k + 1) / (len(incoming) + 1)
+                    img = (incoming[k] * (1 - mix_in) + img * mix_in).astype(np.uint8)
+                if keep_back and k >= s.frames - keep_back:
+                    held.append(img)
+                else:
+                    put(img)
             push_audio(int(round(frame_no / fps * audio.SR)))
             if progress:
                 progress(0.15 + 0.85 * frame_no / total, f"Rendering shot {i + 1} of {len(shots)}")

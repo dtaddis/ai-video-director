@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
-from . import db, keepawake, pipeline
+from . import archive, db, keepawake, pipeline
 from .media import AUDIO_EXT
 from .project import Project, find_project, slugify
 from .runlock import RunLock
@@ -184,6 +184,7 @@ def go(
         _analyze(proj, STAGES, limit)
         _report(proj, show)
     finally:
+        archive.mark_unsaved(proj.root)
         lock.release()
 
 
@@ -345,9 +346,13 @@ def export(project: ProjectOpt = None):
     console.print("In Resolve: File > Import > Timeline, and choose the .fcpxml file.")
 
 
+DIRECT_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.72),
+                 ("read", "Reading each event", 0.21), ("year", "Weighing up the year", 0.02), ("build", "Building the film", 0.02)]
+
+
 @app.command()
 def direct(project: ProjectOpt = None):
-    """The smart cut: watch every clip, work out who is talking, let the planning model
+    """The considered cut: watch every clip, work out who is talking, let the planning model
     decide what the year's film is about, then build the edit. Safe to stop and re-run."""
     import json
     import time
@@ -359,19 +364,37 @@ def direct(project: ProjectOpt = None):
     out_dir = proj.root / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
     status = out_dir / "direct.json"
-    last = [0.0]
+    st = {"stage": "voices", "since": time.time(), "started": time.time(), "done": [], "notes": [], "last": 0.0}
 
-    def report(fraction: float, message: str, **extra) -> None:
-        if time.time() - last[0] > 0.5 or extra.get("done") or extra.get("error"):  # the app reads this to show progress
-            last[0] = time.time()
-            status.write_text(json.dumps({"fraction": fraction, "message": message, "running": True, **extra}), encoding="utf-8")
+    def write(part: float, message: str, **extra) -> None:
+        """Progress for the app: where we are, what has been decided, and how long this step has left."""
+        now = time.time()
+        if now - st["last"] < 0.5 and not extra:
+            return
+        st["last"] = now
+        before = sum(share for key, _, share in DIRECT_STAGES if key in st["done"])
+        share = next(share for key, _, share in DIRECT_STAGES if key == st["stage"])
+        eta = (now - st["since"]) * (1 - part) / part if 0.04 < part < 1 and now - st["since"] > 5 else None
+        status.write_text(json.dumps({
+            "fraction": before + share * part, "message": message, "running": True, "stage": st["stage"],
+            "stages": [{"key": key, "label": label, "state": "done" if key in st["done"] else "now" if key == st["stage"] else "todo"}
+                       for key, label, _ in DIRECT_STAGES],
+            "eta_seconds": eta, "elapsed": now - st["started"], "notes": st["notes"][-80:], **extra}), encoding="utf-8")
 
-    def tracker(lo: float, hi: float):
-        def track(items, total, description):
-            for i, item in enumerate(items, start=1):
-                yield item
-                report(lo + (hi - lo) * i / max(1, total), f"{description}: {i:,} of {total:,}")
-        return track
+    def enter(stage: str) -> None:
+        if st["stage"] != stage:
+            st["done"].append(st["stage"])
+        st["stage"], st["since"] = stage, time.time()
+        write(0.0, next(label for key, label, _ in DIRECT_STAGES if key == stage), entered=stage)
+
+    def note(text: str) -> None:
+        st["notes"].append(text)
+        console.print(f"  {text}")
+
+    def tracker(items, total, description):
+        for i, item in enumerate(items, start=1):
+            yield item
+            write(i / max(1, total), f"{description}: {i:,} of {total:,}")
 
     lock = RunLock(proj.root)
     if not lock.acquire():
@@ -379,29 +402,41 @@ def direct(project: ProjectOpt = None):
         raise typer.Exit(1)
     con = db.connect(proj.db_path)
     try:
-        report(0.0, "Listening to voices")
-        made = voices.embed(con, tracker(0.0, 0.08))
+        enter("voices")
+        made = voices.embed(con, tracker)
         found = voices.rebuild(con)
-        console.print(f"Voices: {found} found ({made} new voice-prints)")
-        r = pipeline.run_describe(proj, con, tracker(0.08, 0.8), say=console.print)
-        console.print(f"Described: {r['processed']} files" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
-        d = director.direct(con, proj.root, proj.settings, lambda f, m: report(0.8 + 0.18 * f, m))
+        note(f"{found} voices told apart" + (f" ({made:,} new voice-prints)" if made else ""))
+        enter("watch")
+        r = pipeline.run_describe(proj, con, tracker, say=console.print)
+        seen = pipeline.summary(con)["described"]
+        note(f"{seen:,} clips and photos described" + (f" ({r['processed']:,} new this time)" if r["processed"] else " (all from earlier)")
+             + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+        enter("read")
+        d = director.direct(con, proj.root, proj.settings, write, note, enter)
         console.print(f"Director ({d['model']}): {d['events']} events weighed" + (f", [red]{d['failed']} failed[/red]" if d["failed"] else ""))
         if d["problem"]:
-            console.print(f"[yellow]{d['problem']}[/yellow]")
+            note(d["problem"])
         proj.settings["story"] = d["story"]
         proj.save()
-        report(0.98, "Building the edit")
+        enter("build")
         edit.build(con, proj.root, proj.settings)
         s = edit.stats(edit.load(con))
+        note(f"The film: {s['seconds'] / 60:.1f} minutes in {s['items']} shots")
     except Exception as exc:
-        report(0.0, f"{type(exc).__name__}: {exc}", error=True, running=False)
+        status.write_text(json.dumps({"fraction": 0.0, "message": f"{type(exc).__name__}: {exc}", "error": True, "running": False,
+                                      "notes": st["notes"][-80:]}), encoding="utf-8")
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
     finally:
         con.close()
+        archive.mark_unsaved(proj.root)
         lock.release()
-    report(1.0, "Done", done=True, running=False)
+    st["done"].append("build")
+    status.write_text(json.dumps({
+        "fraction": 1.0, "message": "Done", "done": True, "running": False, "elapsed": time.time() - st["started"],
+        "stages": [{"key": key, "label": label, "state": "done"} for key, label, _ in DIRECT_STAGES], "notes": st["notes"][-80:],
+        "summary": {"minutes": s["seconds"] / 60, "shots": s["items"], "headline": d["headline"], "left_out": d["left_out"],
+                    "events": d["events"], "story": d["story"]}}), encoding="utf-8")
     console.print(f"Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
 
 

@@ -14,8 +14,10 @@ from pathlib import Path
 from .project import CONFIG_NAME, Project, slugify
 
 EXTENSION = ".avdp"
-SKIP_SUFFIXES = {".mp4", ".mov", ".mkv", ".wav", ".log", ".lock", ".part"}
-SKIP_NAMES = {"run.lock", "library.db-wal", "library.db-shm", "render.json", "direct.json"}
+SKIP_SUFFIXES = {".log", ".lock", ".part"}
+RENDERED = {".mp4", ".mov", ".mkv", ".wav"}  # left out when in the output folder: they can be made again
+UNSAVED = ".unsaved"  # present in a working folder while it holds changes not yet in its .avdp file
+SKIP_NAMES = {"run.lock", "library.db-wal", "library.db-shm", "render.json", "direct.json", UNSAVED}
 STORED = {".jpg", ".jpeg", ".png", ".npz"}  # already compressed: store, do not squeeze again
 
 
@@ -33,12 +35,27 @@ def save(proj: Project, dest: Path | None = None) -> Path:
     tmp = dest.with_name(dest.name + ".part")
     with zipfile.ZipFile(tmp, "w", allowZip64=True) as z:
         for path in sorted(proj.root.rglob("*")):
+            rel = path.relative_to(proj.root)
             if not path.is_file() or path.name in SKIP_NAMES or path.suffix.lower() in SKIP_SUFFIXES:
                 continue
+            if rel.parts[0] == "output" and path.suffix.lower() in RENDERED:
+                continue  # music you dropped in lives in the project's music folder and is kept
             method = zipfile.ZIP_STORED if path.suffix.lower() in STORED else zipfile.ZIP_DEFLATED
             z.write(path, path.relative_to(proj.root).as_posix(), compress_type=method)
     tmp.replace(dest)
+    (proj.root / UNSAVED).unlink(missing_ok=True)
     return dest
+
+
+def mark_unsaved(root: Path) -> None:
+    try:
+        (root / UNSAVED).touch()
+    except OSError:
+        pass
+
+
+def is_unsaved(root: Path) -> bool:
+    return (root / UNSAVED).exists()
 
 
 def describe(path: Path) -> dict:

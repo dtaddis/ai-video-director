@@ -7,6 +7,7 @@ import mimetypes
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from .project import CONFIG_NAME, Project, slugify
 from .runlock import is_running
 
 STATIC = Path(__file__).parent / "static"
+# Requests that do not change the project itself: saving, opening, choosing files, starting or watching jobs, exporting.
+QUIET_PATHS = ("/api/project/", "/api/pick", "/api/run", "/api/edit/render", "/api/edit/export", "/api/smart", "/api/highlights/export",
+               "/api/projects", "/api/open")
 BROWSER_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
@@ -96,6 +100,11 @@ class ItemAdd(BaseModel):
     media_id: int
 
 
+class DroppedFolder(BaseModel):
+    name: str
+    children: list[str] = []
+
+
 class ProjectFile(BaseModel):
     path: str | None = None
     replace: bool = False
@@ -135,6 +144,14 @@ class Settings(BaseModel):
     end_photo: int | None = None
     highlights_count: int | None = None
     highlights_period: str | None = None
+    frame_rate: int | None = None
+    photo_share: float | None = None
+    speech_share: float | None = None
+    music_db: float | None = None
+    duck_db: float | None = None
+    speech_db: float | None = None
+    event_fades: bool | None = None
+    crossfades: str | None = None
 
 
 SETTING_KEYS = tuple(Settings.model_fields)[1:]  # everything but the name, which lives on the project itself
@@ -167,9 +184,16 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         host = (request.headers.get("host") or "").rsplit(":", 1)[0]
         if host not in ("127.0.0.1", "localhost", "testserver"):
             return JSONResponse({"detail": "This app only answers on localhost."}, status_code=403)
-        if request.method not in ("GET", "HEAD") and not (request.headers.get("content-type") or "").startswith("application/json"):
+        kind = request.headers.get("content-type") or ""
+        upload = request.url.path == "/api/music/upload" and kind.startswith("application/octet-stream")
+        if request.method not in ("GET", "HEAD") and not kind.startswith("application/json") and not upload:
             return JSONResponse({"detail": "Requests must be JSON."}, status_code=415)
-        return await call_next(request)
+        response = await call_next(request)
+        # Anything that changed the project leaves it with unsaved changes.
+        if (request.method == "POST" and response.status_code < 400 and state["project"] is not None
+                and not request.url.path.startswith(QUIET_PATHS)):
+            archive.mark_unsaved(state["project"].root)
+        return response
 
     def proj() -> Project:
         if state["project"] is None:
@@ -208,6 +232,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             c = con()
             info = {"name": p.name, "slug": p.root.name, "root": str(p.root), "sources": p.sources, "music": p.music,
                     "summary": pipeline.summary(c), "running": running(),
+                    "unsaved": archive.is_unsaved(p.root), "file": p.settings.get("file") or "",
                     "settings": {k: p.settings[k] for k in SETTING_KEYS},
                     "defaults": {"start_text": render.card_text(p, "start") if not p.settings["start_text"] else "",
                                  "end_text": render.card_text(p, "end") if not p.settings["end_text"] else ""},
@@ -245,7 +270,13 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         if running():
             raise HTTPException(409, "Wait for the analysis to finish before saving.")
         p = proj()
-        dest = archive.save(p, Path(body.path.strip().strip('"')) if body.path else None)
+        target = body.path.strip().strip('"') if body.path else p.settings.get("file")
+        if target:
+            p.settings["file"] = str(Path(target) if str(target).lower().endswith(archive.EXTENSION) else Path(str(target) + archive.EXTENSION))
+        dest = archive.save(p, Path(p.settings["file"]) if p.settings.get("file") else None)
+        if p.settings.get("file") != str(dest):
+            p.settings["file"] = str(dest)
+            p.save()
         return {"path": str(dest), "megabytes": round(dest.stat().st_size / 1e6, 1)}
 
     @app.post("/api/project/open")
@@ -256,13 +287,20 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         source = Path(body.path.strip().strip('"'))
         if not source.is_file():
             raise HTTPException(400, f"No such file: {source}")
+        # The unpacked working copy of that file, if there is one, is replaced by the file's
+        # contents: but never silently when it holds changes that were not saved.
+        target = workspace / "projects" / slugify(source.stem)
+        if target.exists() and archive.is_unsaved(target) and not body.replace:
+            raise HTTPException(409, "The copy of that project on this computer has unsaved changes. Opening the file would discard them.")
         try:
-            state["project"] = archive.load(source, workspace, replace=body.replace)
-        except FileExistsError as exc:
-            raise HTTPException(409, str(exc))
+            opened = archive.load(source, workspace, replace=True)
         except (ValueError, OSError, KeyError) as exc:
             raise HTTPException(400, f"That file could not be opened: {exc}")
-        db.connect(state["project"].db_path).close()
+        opened.settings["file"] = str(source)
+        opened.save()
+        (opened.root / archive.UNSAVED).unlink(missing_ok=True)
+        state["project"] = opened
+        db.connect(opened.db_path).close()
         return get_state()
 
     @app.post("/api/sources")
@@ -293,11 +331,79 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         p.save()
         return get_state()
 
+    @app.post("/api/music/upload")
+    async def upload_music(request: Request, name: str):
+        """Take a dropped audio file and keep a copy with the project (a web page cannot say where a dropped file lives)."""
+        p = proj()
+        safe = Path(name).name
+        if Path(safe).suffix.lower() not in AUDIO_EXT:
+            raise HTTPException(400, f"{safe} is not an audio file the app can use.")
+        data = await request.body()
+        if not data or len(data) > 600_000_000:
+            raise HTTPException(400, "That file is empty or too large.")
+        folder = p.root / "music"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / safe).write_bytes(data)
+        if str(folder / safe) not in p.music:
+            p.music.append(str(folder / safe))
+        p.save()
+        return get_state()
+
+    @app.post("/api/sources/find")
+    def find_dropped_folder(body: DroppedFolder):
+        """A dropped folder arrives with its name and contents but not its location. Look for it near
+        the folders already added, then in the usual places, and add it if exactly one folder matches."""
+        p = proj()
+        wanted, inside = body.name.strip(), [c for c in body.children[:8] if c]
+        if not wanted or "/" in wanted or "\\" in wanted:
+            raise HTTPException(400, "That does not look like a folder.")
+        roots: list[tuple[Path, int]] = []
+        for src in p.sources:
+            for up, depth in ((Path(src).parent, 1), (Path(src).parent.parent, 2)):
+                roots.append((up, depth))
+        home = Path.home()
+        roots += [(home / n, 3) for n in ("Pictures", "Videos", "Desktop", "Downloads", "Documents")] + [(home, 1)]
+        if sys.platform == "win32":
+            import string
+
+            roots += [(Path(f"{letter}:/"), 2) for letter in string.ascii_uppercase if Path(f"{letter}:/").exists()]
+        matches, deadline = [], time.time() + 8
+
+        def search(folder: Path, depth: int) -> None:
+            if time.time() > deadline or len(matches) > 1:
+                return
+            try:
+                entries = [e for e in folder.iterdir() if e.is_dir() and not e.name.startswith((".", "$"))]
+            except OSError:
+                return
+            for e in entries:
+                if e.name == wanted and all((e / c).exists() for c in inside) and e.resolve() not in matches:
+                    matches.append(e.resolve())
+                elif depth > 1:
+                    search(e, depth - 1)
+
+        seen = set()
+        for root, depth in roots:
+            if root.exists() and root not in seen and len(matches) < 2:
+                seen.add(root)
+                search(root, depth)
+        if len(matches) != 1:
+            why = "could not be found" if not matches else "matches more than one place"
+            raise HTTPException(404, f"The folder “{wanted}” {why}. A web page is not told where a dropped folder lives, so use “Add folder…” for this one.")
+        if str(matches[0]) not in p.sources:
+            p.sources.append(str(matches[0]))
+            p.save()
+        return get_state()
+
     @app.post("/api/pick")
     def pick(body: Pick):
         """Show the operating system's own folder or file chooser and return what was picked."""
         if body.kind == "folder":
             code = "p = filedialog.askdirectory(title='Choose a folder of photos and videos'); print(p)"
+        elif body.kind == "save":
+            start = slugify(state["project"].name) if state["project"] else "project"
+            code = (f"p = filedialog.asksaveasfilename(title='Save project as', defaultextension='.avdp', initialfile={start!r}, "
+                    "filetypes=[('AI Video Director project', '*.avdp')]); print(p)")
         elif body.kind == "project":
             code = "p = filedialog.askopenfilename(title='Open a project file', filetypes=[('AI Video Director project', '*.avdp')]); print(p)"
         elif body.kind == "audio":
@@ -741,7 +847,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         p = proj()
         changed = body.model_dump(exclude_unset=True)
         allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
-                   "highlights_period": ("day", "week", "month", "year")}
+                   "highlights_period": ("day", "week", "month", "year"), "frame_rate": (24, 25, 30, 50, 60),
+                   "crossfades": ("never", "sometimes", "often")}
+        limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
         for key, value in changed.items():
             if key == "name":
                 if (value or "").strip():
@@ -761,6 +869,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 if value not in allowed[key]:
                     raise HTTPException(400, f"Unknown {key}: {value}")
                 p.settings[key] = value
+            elif key in limits:
+                if value is not None:
+                    p.settings[key] = max(limits[key][0], min(float(value), limits[key][1]))
             elif key == "highlights_count":
                 p.settings[key] = max(1, min(int(value or 1), 50))
             else:

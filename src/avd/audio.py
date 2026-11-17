@@ -101,14 +101,35 @@ def db_to_gain(db: float) -> float:
     return float(10 ** (db / 20))
 
 
-def fade_edges(audio: np.ndarray, seconds: float = 0.02) -> np.ndarray:
-    """Tiny fades at both ends so cuts do not click."""
-    k = min(int(seconds * SR), len(audio) // 2)
-    if k > 0:
-        ramp = np.linspace(0.0, 1.0, k, dtype=np.float32)[:, None]
-        audio[:k] *= ramp
-        audio[-k:] *= ramp[::-1]
+def fade_edges(audio: np.ndarray, head: float = 0.02, tail: float | None = None) -> np.ndarray:
+    """Fades at both ends, in seconds: tiny by default so cuts do not click, longer where a
+    shot fades or cross-fades."""
+    for seconds, at_start in ((head, True), (head if tail is None else tail, False)):
+        k = min(int(seconds * SR), len(audio) // 2)
+        if k > 0:
+            ramp = np.linspace(0.0, 1.0, k, dtype=np.float32)[:, None]
+            if at_start:
+                audio[:k] *= ramp
+            else:
+                audio[-k:] *= ramp[::-1]
     return audio
+
+
+def loudness_db(audio: np.ndarray) -> float:
+    """How loud a stretch of sound is, in dB below full scale, judged on its louder half so
+    that pauses and silences do not drag the figure down."""
+    if len(audio) < SR // 10:
+        return -120.0
+    n = len(audio) // (SR // 10)
+    blocks = np.sqrt((audio[: n * (SR // 10)].reshape(n, -1) ** 2).mean(axis=1))
+    loud = np.sort(blocks)[n // 2:]
+    return float(20 * np.log10(max(1e-6, float(np.sqrt((loud ** 2).mean())))))
+
+
+def gain_to_reach(audio: np.ndarray, target_db: float, max_boost_db: float = 15.0, max_cut_db: float = 30.0) -> float:
+    """The factor that brings this sound to the target loudness, within sensible limits."""
+    change = float(np.clip(target_db - loudness_db(audio), -max_cut_db, max_boost_db))
+    return db_to_gain(change)
 
 
 def write_wav(path: Path, audio: np.ndarray) -> None:

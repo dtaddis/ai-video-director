@@ -70,6 +70,7 @@ class Dossier:
     event_id: int
     text: str
     moments: dict[str, edit.Candidate] = field(default_factory=dict)
+    day: str = ""  # the event's date, for showing progress
     line: str = ""  # material summary for the year pass
 
     def digest(self, salt: str) -> str:
@@ -155,6 +156,7 @@ def dossiers(con: sqlite3.Connection, root: Path, cands: list[edit.Candidate] | 
                 lines.append(f"  {mid} the photo")
         lines.append(f"\nRate every one of these moments: {', '.join(d.moments)}.")
         d.text = "\n".join(lines)
+        d.day = f"{t0:%d %b}"
         d.line = f"{e['n_videos']} videos {_clock(e['video_seconds'] or 0)}, {e['n_photos']} photos"
         out.append(d)
     return out
@@ -169,7 +171,8 @@ def _ask(ep: llm.Endpoint, system: str, text: str, schema: dict, **kw) -> dict:
         return llm.chat(ep, system, text, schema=schema, **kw)
 
 
-def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callable[[float, str], None] | None = None) -> dict:
+def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callable[[float, str], None] | None = None,
+           note: Callable[[str], None] | None = None, stage: Callable[[str], None] | None = None) -> dict:
     """Run both passes and store the result. Events already read with the same content are not asked about again."""
     ep = llm.endpoint(settings, "planner")
     brief = _brief(settings, con)
@@ -191,7 +194,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     with ThreadPoolExecutor(max_workers=int(settings.get("describe_parallel", 2))) as pool:
         for i, (d, reply) in enumerate(pool.map(read, fresh), start=1):
             if progress:
-                progress(0.9 * i / max(1, len(fresh)), f"Reading event {i} of {len(fresh)}")
+                progress(i / max(1, len(fresh)), f"Reading event {i} of {len(fresh)}")
             if isinstance(reply, Exception):
                 failed += 1
                 continue
@@ -203,6 +206,8 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                 title = " ".join(w for w in title.split() if w.lower() not in ("first", "first-ever")).strip()
                 title = title[:1].upper() + title[1:]
             data["title"] = title or "Untitled"
+            if note:
+                note(f"{d.day}: {data['title']} — importance {data['importance']} of 5")
             con.execute("INSERT OR REPLACE INTO events_ai (event_id, digest, data, weight) VALUES (?, ?, ?, NULL)",
                         (d.event_id, d.digest(salt), json.dumps(data)))
             for c in d.moments.values():
@@ -225,7 +230,9 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     story, weights, problem = "", {}, ""
     if lines:
         if progress:
-            progress(0.92, "Weighing up the whole year")
+            progress(1.0, "Every event read")
+        if stage:
+            stage("year")
         try:
             n_head = max(3, min(12, round(len(lines) * 0.06)))
             reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head),
@@ -250,9 +257,18 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
         by_importance = {5: 6.0, 4: 4.0, 3: 1.5, 2: 0.5, 1: 0.0}[importance]
         con.execute("UPDATE events_ai SET weight = ? WHERE event_id = ?", (weights.get(r["event_id"], by_importance), r["event_id"]))
     con.commit()
+    final = {r["event_id"]: r["weight"] for r in con.execute("SELECT event_id, weight FROM events_ai")}
+    titles = {r["event_id"]: json.loads(r["data"])["title"] for r in rows}
+    headline = [titles[e] for e in titles if final.get(e) == HEADLINE]
+    dropped = sum(1 for e in titles if final.get(e) == LEFT_OUT)
+    if note:
+        if headline:
+            note("Headline events of the year: " + "; ".join(headline))
+        note(f"{dropped} of {len(rows)} events left out as routine or empty")
     if progress:
         progress(1.0, "Done")
-    return {"events": len(rows), "read": len(fresh) - failed, "failed": failed, "story": story, "model": ep.model, "problem": problem}
+    return {"events": len(rows), "read": len(fresh) - failed, "failed": failed, "story": story, "model": ep.model, "problem": problem,
+            "headline": headline, "left_out": dropped}
 
 
 def guidance(con: sqlite3.Connection) -> dict | None:

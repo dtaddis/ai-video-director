@@ -197,4 +197,92 @@ def test_project_file_through_the_app(client, tmp_path):
     opened = client.post("/api/project/open", json={"path": saved["path"]}).json()
     assert opened["project"]["name"] == "Test Film" and opened["project"]["slug"] == "saved"
     assert len(client.get("/api/library").json()["items"]) == 12
-    assert client.post("/api/project/open", json={"path": saved["path"]}).status_code == 409  # already unpacked
+    state = client.get("/api/state").json()["project"]
+    assert state["unsaved"] is False and state["file"] == saved["path"]
+    assert client.post("/api/project/open", json={"path": saved["path"]}).status_code == 200  # nothing unsaved: just reopen
+
+    # Any change leaves the project unsaved, and opening a file over unsaved work needs a clear yes.
+    client.post("/api/settings", json={"mood": "Funny"})
+    assert client.get("/api/state").json()["project"]["unsaved"] is True
+    assert client.post("/api/project/open", json={"path": saved["path"]}).status_code == 409
+    assert client.get("/api/state").json()["project"]["settings"]["mood"] == "Funny"  # still there
+    # Save goes back to the same file without asking where; then nothing is unsaved.
+    again = client.post("/api/project/save", json={}).json()
+    assert again["path"] == saved["path"] and client.get("/api/state").json()["project"]["unsaved"] is False
+    client.post("/api/settings", json={"mood": "Calm"})
+    discarded = client.post("/api/project/open", json={"path": saved["path"], "replace": True}).json()
+    assert discarded["project"]["settings"]["mood"] == "Funny" and discarded["project"]["unsaved"] is False
+
+
+def test_dropped_music_is_kept_with_the_project(client, tmp_path):
+    import zipfile
+
+    from conftest import make_tone
+
+    tone = make_tone(tmp_path / "Our Song.wav", 1.0).read_bytes()
+    r = client.post("/api/music/upload", params={"name": "Our Song.wav"}, content=tone, headers={"content-type": "application/octet-stream"})
+    assert r.status_code == 200 and any(m.endswith("Our Song.wav") for m in r.json()["project"]["music"])
+    assert client.post("/api/music/upload", params={"name": "notes.txt"}, content=b"x", headers={"content-type": "application/octet-stream"}).status_code == 400
+    assert client.post("/api/music/upload", params={"name": "../../evil.wav"}, content=tone, headers={"content-type": "application/octet-stream"}).status_code == 200
+    assert not (tmp_path / "evil.wav").exists()  # the name is used, never a path
+    saved = client.post("/api/project/save", json={"path": str(tmp_path / "with music")}).json()
+    with zipfile.ZipFile(saved["path"]) as z:
+        assert "music/Our Song.wav" in z.namelist()
+
+
+def test_dropped_folder_is_found_next_to_the_others(client, tmp_path):
+    sibling = tmp_path / "more footage"
+    sibling.mkdir()
+    (sibling / "clip1.mp4").write_bytes(b"x")
+    found = client.post("/api/sources/find", json={"name": "more footage", "children": ["clip1.mp4"]}).json()
+    assert str(sibling.resolve()) in found["project"]["sources"]
+    assert client.post("/api/sources/find", json={"name": "no such folder anywhere 12345", "children": []}).status_code == 404
+    assert client.post("/api/sources/find", json={"name": "a/b", "children": []}).status_code == 400
+
+
+def test_new_settings_are_kept_within_limits(client):
+    saved = client.post("/api/settings", json={"frame_rate": 25, "photo_share": 0.9, "music_db": -60, "crossfades": "often", "event_fades": False}).json()
+    assert (saved["frame_rate"], saved["photo_share"], saved["music_db"], saved["crossfades"], saved["event_fades"]) == (25, 0.6, -40.0, "often", False)
+    assert client.post("/api/settings", json={"frame_rate": 29}).status_code == 400
+    assert client.post("/api/settings", json={"crossfades": "always"}).status_code == 400
+
+
+def test_fades_around_events_and_cross_fades_within(film):  # noqa: F811
+    proj, con, _ = film
+    proj.settings.update(end_card=False, target_minutes=0.6, event_fades=False, crossfades="never")
+    edit.build(con, proj.root, proj.settings)
+    out = proj.root / "output"
+    plain, length = render.timeline(con, proj, out)
+    assert all(s.fade_in == s.fade_out == s.xfade == 0 for s in plain)
+    assert length == sum(s.frames for s in plain)
+
+    proj.settings.update(event_fades=True, crossfades="often")
+    shots, total = render.timeline(con, proj, out)
+    crossed = [s for s in shots if s.xfade]
+    assert crossed and all(s.role != "talk" for s in crossed)  # speech is never cross-faded
+    assert total == length - sum(s.xfade for s in shots)  # overlapping shots shorten the film
+    # A fade down is always answered by a fade up, and only where the event changes.
+    for a, b in zip(shots, shots[1:]):
+        assert bool(a.fade_out) == bool(b.fade_in)
+        if a.fade_out:
+            assert a.event_id != b.event_id and not b.xfade
+        if b.xfade:
+            assert a.event_id == b.event_id
+
+    # Chapters: two neighbouring days that each get a sequence run together; a later event fades in and out.
+    def shot(event, day, n):
+        return [render.Shot("video", "broll", "x.mp4", 0.0, 90, 0, media_id=10 * event + k, event_id=event, when=f"2026-07-{day:02d}T10:00:00") for k in range(n)]
+
+    made = shot(1, 1, 3) + shot(2, 2, 3) + shot(3, 20, 3) + shot(4, 21, 1)
+    render.plan_transitions(made, {"event_fades": True, "crossfades": "never"}, 30)
+    assert [bool(s.fade_out) for s in made] == [False] * 5 + [True, False, False, True, False]
+    assert [bool(s.fade_in) for s in made] == [False] * 6 + [True, False, False, True]
+    # An editing timeline gets plain cuts, end to end.
+    cuts, cut_length = render.timeline(con, proj, out, transitions=False)
+    assert cut_length == length and [s.start for s in cuts] == [s.start for s in plain]
+
+    import av
+
+    result = render.render(con, proj, out / "fades.mp4", size=(320, 180))
+    with av.open(result["path"]) as c:
+        assert c.streams.video[0].frames == total  # every frame accounted for, cross-fades included

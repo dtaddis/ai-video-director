@@ -44,7 +44,8 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     fps = int(proj.settings["frame_rate"])
     width, height = output_size(proj.settings)
-    shots, total = timeline(con, proj, out_dir, (width, height))
+    # Shots go in end to end with plain cuts; fades and cross-fades are left for you to add in the editor.
+    shots, total = timeline(con, proj, out_dir, (width, height), transitions=False)
     if not shots:
         raise ValueError("There is no edit yet. Build one first.")
     frame = Fraction(1, fps)

@@ -37,8 +37,14 @@ DEFAULT_SETTINGS = {
     "photo_share": 0.10,
     "photo_seconds": 2.5,
     "max_event_share": 0.10,  # no single day takes more than this much of the film
-    "broll_gain_db": -20.0,  # original sound under music-led video
-    "duck_db": -12.0,  # how far the music dips under speech
+    # Sound. Loudness targets are in dB below full scale; lower numbers are quieter.
+    "speech_db": -18.0,  # speech is brought up to about this level
+    "music_db": -24.0,  # the music sits here, comfortably under speech
+    "duck_db": -14.0,  # and dips this much further while someone is speaking
+    "broll_gain_db": -20.0,  # how much of a clip's own sound is kept under music-led video
+    # Transitions
+    "event_fades": True,  # fade down and up around events that get a sequence
+    "crossfades": "sometimes",  # never | sometimes | often: cross-fade between shots within an event
     # Title cards: off unless you turn them on. Empty text means the default message,
     # "Welcome to <project>" and "Thanks for watching <project>".
     "start_card": False,
@@ -55,7 +61,8 @@ DEFAULT_SETTINGS = {
     "aspect": "16:9",  # 16:9 | 9:16 | 4:3 | 16:10 | 1:1 | 21:9
     "quality": "high",  # low | medium | high | lossless
     "codec": "h264",  # h264 | hevc | av1 | mpeg4
-    "frame_rate": 30,
+    "frame_rate": 30,  # 24 | 25 | 30 | 50 | 60
+    "file": "",  # the .avdp file this project was last saved to or opened from
     # Photo highlights: the best few photos from each period
     "highlights_count": 5,
     "highlights_period": "month",  # day | week | month | year
