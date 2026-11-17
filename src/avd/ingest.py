@@ -12,7 +12,7 @@ from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
-from . import db
+from . import db, drives
 from .dates import parse_container, parse_exif, parse_filename, resolve_date
 from .media import PHOTO_EXT, VIDEO_EXT, fingerprint, oriented_bgr
 
@@ -201,7 +201,12 @@ def ingest(con: sqlite3.Connection, sources: list[str], track: Track = _plain,
            date_from: str | None = None, date_to: str | None = None) -> dict:
     """Bring the library in line with what is on disk. Returns counts."""
     found: dict[str, str] = {}
+    unreachable: dict[str, str] = {}  # source folder -> why its drive cannot be read
     for src in sources:
+        why = drives.drive_problem(src)
+        if why:
+            unreachable[src] = why  # a locked or unplugged drive: leave what we know about it alone
+            continue
         for path, kind in iter_media(Path(src)):
             found[str(path)] = kind
     known = {r["path"]: r for r in con.execute("SELECT id, path, size, mtime FROM media")}
@@ -228,13 +233,17 @@ def ingest(con: sqlite3.Connection, sources: list[str], track: Track = _plain,
                 f"ON CONFLICT(path) DO UPDATE SET {updates}",
                 rec,
             )
-    gone = [p for p in known if p not in found]
+    def on_unreachable(p: str) -> bool:
+        return any(Path(p).is_relative_to(src) for src in unreachable)
+
+    gone = [p for p in known if p not in found and not on_unreachable(p)]
     con.execute("UPDATE media SET missing = 0")
     con.executemany("UPDATE media SET missing = 1 WHERE path = ?", [(p,) for p in gone])
     outside = apply_date_range(con, date_from, date_to)
     dupes = dedupe(con)
     con.commit()
-    return {"found": len(found), "new_or_changed": len(todo), "missing": len(gone), "duplicates": dupes, "outside": outside}
+    return {"found": len(found), "new_or_changed": len(todo), "missing": len(gone), "duplicates": dupes, "outside": outside,
+            "unreachable": sorted(set(unreachable.values()))}
 
 
 def dedupe(con: sqlite3.Connection, photo_match: float = 0.98, video_match: float = 0.95) -> int:

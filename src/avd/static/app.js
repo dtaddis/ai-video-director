@@ -39,6 +39,28 @@ function toast(message) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
 }
 
+// The reason a clip or photo cannot be loaded (a locked or unplugged drive, a moved file), from the server.
+async function whyNoFile(src) {
+  try {
+    const r = await fetch(src.split('#')[0], { headers: { Range: 'bytes=0-0' } });
+    if (!r.ok) return (await r.json()).detail || 'This file could not be opened.';
+  } catch { return 'This file could not be opened.'; }
+  return 'Your browser cannot play this file.';
+}
+
+// When a player or picture fails to load, say why in its place rather than leaving it blank.
+function explainFailure(el) {
+  el.addEventListener('error', async () => {
+    const src = el.currentSrc || el.src;
+    if (!src || el.dataset.failed) return;
+    el.dataset.failed = '1';
+    const why = await whyNoFile(src);
+    el.style.display = 'none';
+    el.after(h('div', { class: 'loadfail' }, h('div', { class: 'big' }, '⚠'), why));
+  });
+  return el;
+}
+
 const num = n => Number(n || 0).toLocaleString();
 const pad = n => String(n).padStart(2, '0');
 function fmtDur(s) {
@@ -140,6 +162,7 @@ function show(name) {
   if (S.observer) { S.observer.disconnect(); S.observer = null; }
   S.scroller = null;
   S.mounted.clear();
+  tlpPause();  // leaving the timeline stops its playback, music included
   view.replaceChildren();
   clearTimeout(F.timer);
   clearTimeout(F.smartTimer);
@@ -486,9 +509,9 @@ async function renderLightbox() {
   if (token !== LB.token) return;
   LB.detail = d;
   const box = $('#lightbox');
-  const media = d.kind === 'video'
+  const media = explainFailure(d.kind === 'video'
     ? h('video', { src: `/file/${d.id}`, controls: true, autoplay: true })
-    : h('img', { src: `/file/${d.id}`, alt: '' });
+    : h('img', { src: `/file/${d.id}`, alt: '' }));
   const facts = [`${d.width}×${d.height}`];
   if (d.kind === 'video') facts.push(fmtDur(d.duration));
   facts.push(fmtBytes(d.size));
@@ -689,7 +712,7 @@ async function renderVoices(page, names) {
     grid.append(h('div', { class: 'pcard' },
       h('button', { title: 'Play an example', onclick: () => {
         player.src = `/file/${v.media_id}#t=${Math.max(0, v.t0 - 0.2)},${v.t1 + 0.2}`;
-        player.play().catch(err => toast(err.message));
+        player.play().catch(async () => toast(await whyNoFile(player.src)));
       } }, '▶ Play an example'),
       h('input', { type: 'text', value: v.name || '', placeholder: 'Whose voice?', list: 'names', 'aria-label': 'Whose voice',
         style: v.suggested ? 'font-style:italic' : '',
@@ -1260,7 +1283,7 @@ async function openTrim(item) {
   if (item.kind !== 'video') {
     const secs = h('input', { type: 'number', min: 1, max: 15, step: 0.5, value: item.src_out - item.src_in, style: 'width:80px' });
     box.replaceChildren(
-      h('div', { class: 'lb-stage' }, h('img', { src: `/file/${d.id}`, alt: '' })),
+      h('div', { class: 'lb-stage' }, explainFailure(h('img', { src: `/file/${d.id}`, alt: '' }))),
       h('button', { class: 'lb-close', title: 'Close (Esc)', onclick: close }, '✕'),
       h('aside', { class: 'lb-info' }, ...common,
         h('label', {}, 'Show for ', secs, ' seconds'),
@@ -1274,7 +1297,7 @@ async function openTrim(item) {
   const closeUp = dur > 40;
   const setWindow = whole => { [T.v0, T.v1] = whole || !closeUp ? [0, dur] : [Math.max(0, T.a - 12), Math.min(dur, T.b + 12)]; };
   setWindow(false);
-  const video = h('video', { src: `/file/${d.id}`, controls: true, preload: 'auto' });
+  const video = explainFailure(h('video', { src: `/file/${d.id}`, controls: true, preload: 'auto' }));
   T.video = video;
   video.addEventListener('loadedmetadata', () => { video.currentTime = T.a; }, { once: true });
   const bar = h('div', { class: 'trimbar' });
@@ -1371,20 +1394,230 @@ async function tlApply(promise) {
   if (S.view === 'timeline') drawTimeline($('.page'));
 }
 
+// Playing the timeline. Two video players take turns, so the next shot is loaded and waiting at
+// its first frame before the cut reaches it; photos are shown for their time; the music plays
+// underneath and dips while someone speaks. A quick look at the edit: the render sets the final
+// sound levels and adds the fades.
+const TLP = { t: 0, total: 0, items: [], starts: [], sig: '', i: -1, playing: false, cur: null, slot: 0, clock: 0, raf: 0,
+  root: null, vids: [], img: null, note: null, btn: null, time: null, music: null, tracks: null, track: 0 };
+
+function tlpMonitor() {
+  if (TLP.root) return TLP.root;
+  const player = () => {
+    const v = h('video', { preload: 'auto', playsInline: true });
+    v.addEventListener('error', async () => {
+      if (!v.getAttribute('src')) return;
+      v.dataset.broken = '1';
+      const why = await whyNoFile(v.src);
+      if (TLP.cur === v) TLP.note.textContent = why;
+    });
+    return v;
+  };
+  TLP.vids = [player(), player()];
+  TLP.img = h('img', { alt: '', onerror: async () => {
+    if (TLP.img.getAttribute('src') && !TLP.cur) TLP.note.textContent = await whyNoFile(TLP.img.src);
+  } });
+  TLP.note = h('div', { class: 'tlp-note' });
+  TLP.screen = h('div', { class: 'tlp-screen' }, ...TLP.vids, TLP.img, TLP.note);
+  TLP.music = new Audio();
+  TLP.music.addEventListener('ended', () => { if (TLP.tracks && TLP.tracks.length) tlpTrack((TLP.track + 1) % TLP.tracks.length, 0); });
+  TLP.btn = h('button', { class: 'primary', title: 'Shortcut: Space', onclick: () => (TLP.playing ? tlpPause() : tlpPlay()) }, '▶ Play');
+  TLP.time = h('span', { class: 'tlp-time' });
+  TLP.root = h('div', { class: 'tlp' }, TLP.screen,
+    h('div', { class: 'tlp-bar' },
+      h('button', { title: 'Back to the start', onclick: () => tlpSeek(0) }, '⏮'), TLP.btn, TLP.time,
+      h('span', { class: 'dim small' }, 'A quick preview: the render sets the final sound levels and adds the fades.')));
+  return TLP.root;
+}
+
+const tlpDur = it => it.src_out - it.src_in;
+function tlpShotAt(t) {
+  let i = 0;
+  while (i + 1 < TLP.starts.length && TLP.starts[i + 1] <= t) i++;
+  return i;
+}
+
+// Rough levels from the project's sound settings: speech at full volume, video under music turned
+// down, the music below speech level and lower again while someone talks.
+function tlpLevels(it) {
+  const set = S.project.settings;
+  const val = (k, d) => (Number.isFinite(+set[k]) && set[k] !== null && set[k] !== '' ? +set[k] : d);
+  const gain = db => Math.max(0, Math.min(1, Math.pow(10, db / 20)));
+  const talk = it.role === 'talk';
+  return { clip: talk ? 1 : gain(val('broll_gain_db', -20)),
+    music: gain(val('music_db', -24) - val('speech_db', -18) + (talk ? val('duck_db', -14) : 0)) };
+}
+
+// Make a player ready at a shot's moment without playing it.
+function tlpLoad(v, i, off) {
+  const it = TLP.items[i];
+  const src = `/file/${it.media_id}`;
+  v.dataset.for = String(i);
+  const seek = () => { if (v.dataset.for === String(i)) v.currentTime = it.src_in + off; };
+  if (v.getAttribute('src') !== src) {
+    delete v.dataset.broken;
+    v.src = src;
+    v.addEventListener('loadedmetadata', seek, { once: true });
+  } else if (v.readyState >= 1) seek();
+  else v.addEventListener('loadedmetadata', seek, { once: true });
+  v.pause();
+}
+
+function tlpShow(i, off) {
+  const it = TLP.items[i];
+  TLP.i = i;
+  TLP.note.textContent = '';
+  const lv = tlpLevels(it);
+  TLP.music.volume = lv.music;
+  const prev = TLP.cur;
+  if (it.kind === 'video') {
+    let v = TLP.vids.find(x => x.dataset.for === String(i));
+    if (v) { if (Math.abs(v.currentTime - (it.src_in + off)) > 0.25) v.currentTime = it.src_in + off; }
+    else { v = TLP.vids[TLP.slot]; tlpLoad(v, i, off); }
+    TLP.cur = v;
+    TLP.slot = TLP.vids.indexOf(v) ^ 1;
+    v.volume = lv.clip;
+    if (v.dataset.broken) whyNoFile(v.src).then(why => { if (TLP.cur === v) TLP.note.textContent = why; });
+    if (TLP.playing) v.play().catch(() => {});
+  } else {
+    TLP.cur = null;
+    TLP.img.src = `/file/${it.media_id}`;
+  }
+  if (prev && prev !== TLP.cur) prev.pause();
+  for (const el of [...TLP.vids, TLP.img]) el.classList.toggle('on', el === (TLP.cur || TLP.img));
+  TLP.clock = performance.now() - off * 1000;  // photos, and clips that cannot be read, run on this clock
+  const next = TLP.items[i + 1];
+  if (next && next.kind === 'video') tlpLoad(TLP.vids[TLP.slot], i + 1, 0);
+  else if (next) new Image().src = `/file/${next.media_id}`;
+  for (const el of document.querySelectorAll('.tl-clip.now')) el.classList.remove('now');
+  const clip = document.querySelector(`.tl-clip[data-i="${i}"]`);
+  if (clip) clip.classList.add('now');
+}
+
+async function tlpLoadTracks() {
+  if (TLP.tracks) return;
+  const n = (S.project.music || []).length;
+  TLP.tracks = await Promise.all(Array.from({ length: n }, (_, k) => new Promise(done => {
+    const a = new Audio();
+    a.preload = 'metadata';
+    a.addEventListener('loadedmetadata', () => done(a.duration || 0), { once: true });
+    a.addEventListener('error', () => done(0), { once: true });
+    a.src = `/music/${k}`;
+  })));
+}
+
+function tlpTrack(k, at) {
+  TLP.track = k;
+  const src = `/music/${k}`;
+  const go = () => { TLP.music.currentTime = at; if (TLP.playing) TLP.music.play().catch(() => {}); };
+  if (TLP.music.getAttribute('src') !== src) { TLP.music.src = src; TLP.music.addEventListener('loadedmetadata', go, { once: true }); }
+  else go();
+}
+
+// The music runs from the start of the film, track after track, and repeats if the film is longer.
+function tlpMusicAt(t) {
+  const lens = TLP.tracks || [];
+  const all = lens.reduce((a, b) => a + b, 0);
+  if (!all) { TLP.music.pause(); return; }
+  let rest = t % all, k = 0;
+  while (k < lens.length - 1 && rest >= lens[k]) { rest -= lens[k]; k++; }
+  tlpTrack(k, rest);
+}
+
+function tlpPaint() {
+  if (!TLP.time) return;
+  TLP.time.textContent = `${fmtClock(TLP.t)} / ${fmtClock(TLP.total)}`;
+  const head = $('.tl-playhead');
+  if (head) head.style.left = `${TLP.t * TL.pps}px`;
+  const sc = $('.tl-scroll');
+  if (TLP.playing && sc) {
+    const px = TLP.t * TL.pps;
+    if (px < sc.scrollLeft || px > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = px - 40;
+  }
+}
+
+function tlpTick() {
+  if (!TLP.playing) return;
+  if (!document.body.contains(TLP.root)) { tlpPause(); return; }
+  const it = TLP.items[TLP.i];
+  const v = TLP.cur;
+  const off = v && !v.dataset.broken ? v.currentTime - it.src_in : (performance.now() - TLP.clock) / 1000;
+  TLP.t = TLP.starts[TLP.i] + Math.max(0, Math.min(off, tlpDur(it)));
+  if (off >= tlpDur(it) - 0.02 || (v && v.ended)) {
+    if (TLP.i + 1 >= TLP.items.length) { tlpPause(); TLP.t = TLP.total; tlpPaint(); return; }
+    tlpShow(TLP.i + 1, 0);
+  }
+  tlpPaint();
+}
+
+async function tlpPlay() {
+  if (!TLP.items.length) return;
+  if (TLP.t >= TLP.total - 0.05) TLP.t = 0;
+  TLP.playing = true;
+  TLP.btn.textContent = '⏸ Pause';
+  const i = tlpShotAt(TLP.t);
+  tlpShow(i, TLP.t - TLP.starts[i]);
+  // A plain timer rather than animation frames, which stop whenever the window is covered.
+  clearInterval(TLP.raf);
+  TLP.raf = setInterval(tlpTick, 15);
+  await tlpLoadTracks();
+  if (TLP.playing) tlpMusicAt(TLP.t);
+}
+
+function tlpPause() {
+  TLP.playing = false;
+  clearInterval(TLP.raf);
+  if (TLP.btn) TLP.btn.textContent = '▶ Play';
+  for (const v of TLP.vids) v.pause();
+  if (TLP.music) TLP.music.pause();
+}
+
+function tlpSeek(t) {
+  TLP.t = Math.max(0, Math.min(TLP.total, t));
+  if (!TLP.items.length) return;
+  const i = tlpShotAt(TLP.t);
+  tlpShow(i, TLP.t - TLP.starts[i]);
+  if (TLP.playing) tlpMusicAt(TLP.t);
+  tlpPaint();
+}
+
+document.addEventListener('keydown', e => {
+  if (S.view !== 'timeline' || e.key !== ' ' || !$('#trim').hidden || !TLP.items.length) return;
+  if (e.target instanceof Element && e.target.matches('input, select, textarea, button, a')) return;
+  e.preventDefault();
+  if (TLP.playing) tlpPause(); else tlpPlay();
+});
+
 function drawTimeline(page) {
   const { items, events } = TL.data;
   const keepScroll = $('.tl-scroll') ? $('.tl-scroll').scrollLeft : 0;
-  page.replaceChildren(h('h2', {}, 'Timeline'),
-    h('p', { class: 'hint' }, 'The film from left to right. Drag a shot sideways to slide it earlier or later; drag either end to trim it; click it to lock, adjust or remove it. ',
+  // The player stays put while the rest is redrawn, so zooming or editing does not interrupt it.
+  let head = page.querySelector(':scope > .tl-head'), body = page.querySelector(':scope > .tl-body');
+  const fresh = !head;
+  if (fresh) {
+    head = h('div', { class: 'tl-head' });
+    body = h('div', { class: 'tl-body' });
+    page.replaceChildren(head, tlpMonitor(), body);
+  }
+  head.replaceChildren(h('h2', {}, 'Timeline'),
+    h('p', { class: 'hint' }, 'The film from left to right. Press Play (or Space) to watch it; click the time ruler to jump. Drag a shot sideways to slide it earlier or later; drag either end to trim it; click it to lock, adjust or remove it. ',
       'Anything you move or trim is locked in place. When you have made your changes, Rebuild fills the rest of the film around them.'));
+  body.replaceChildren();
+  TLP.root.hidden = !items.length;
   if (!items.length) {
-    page.append(emptyState('Nothing on the timeline yet', 'Direct the film first.', h('button', { class: 'primary', onclick: () => show('film') }, 'Open the Film tab')));
+    tlpPause();
+    body.append(emptyState('Nothing on the timeline yet', 'Direct the film first.', h('button', { class: 'primary', onclick: () => show('film') }, 'Open the Film tab')));
     return;
   }
   const dur = i => i.src_out - i.src_in;
   const starts = [];
   let total = 0;
   for (const it of items) { starts.push(total); total += dur(it); }
+  const size = (S.project.options && S.project.options.size) || [16, 9];
+  TLP.screen.style.aspectRatio = `${size[0]} / ${size[1]}`;
+  const sig = items.map(it => `${it.id}:${it.src_in}:${it.src_out}`).join(',');
+  const changed = sig !== TLP.sig;
+  Object.assign(TLP, { items, starts, total, sig });
   const pps = TL.pps;
   const x = t => t * pps;
   const sel = items.find(i => i.id === TL.sel) || null;
@@ -1403,7 +1636,7 @@ function drawTimeline(page) {
     drawTimeline(page);
     $('.tl-scroll').scrollLeft = centre * TL.pps - (anchorX ?? $('.tl-scroll').clientWidth / 2);
   };
-  page.append(h('div', { class: 'toolbar' }, rebuild,
+  head.append(h('div', { class: 'toolbar' }, rebuild,
     h('label', { class: 'dim' }, 'Zoom ', zoom),
     h('span', { class: 'dim' }, `${fmtDur(total)} · ${num(items.length)} shots · ${num(items.filter(i => i.manual).length)} locked`)));
 
@@ -1431,11 +1664,27 @@ function drawTimeline(page) {
   });
   const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks' },
     ...items.map((it, i) => (it.role === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
-  inner.append(ruler, evRow, track, music);
+  inner.append(ruler, evRow, track, music, h('div', { class: 'tl-playhead' }));
   const scroll = h('div', { class: 'tl-scroll', tabIndex: 0 }, inner);
   const inspect = h('div', { class: 'card', id: 'tlInspect', style: 'margin-top:14px' });
-  page.append(scroll, inspect);
+  body.append(scroll, inspect);
   scroll.scrollLeft = keepScroll;
+
+  // Click or drag along the ruler to move the playhead.
+  let scrubbing = false;
+  const scrubTo = e => tlpSeek((e.clientX - inner.getBoundingClientRect().left) / pps);
+  ruler.addEventListener('pointerdown', e => { scrubbing = true; ruler.setPointerCapture(e.pointerId); scrubTo(e); });
+  ruler.addEventListener('pointermove', e => { if (scrubbing) scrubTo(e); });
+  ruler.addEventListener('pointerup', () => { scrubbing = false; });
+  if (fresh || changed) {
+    // The shots have changed: whatever the players had waiting may no longer be the right shot.
+    for (const v of TLP.vids) v.dataset.for = '';
+    tlpSeek(Math.min(TLP.t, total));
+  } else {
+    tlpPaint();
+    const now = document.querySelector(`.tl-clip[data-i="${TLP.i}"]`);
+    if (now) now.classList.add('now');
+  }
 
   // What is selected, and what can be done with it.
   const select = id => { TL.sel = id; drawTimeline(page); };
@@ -1460,6 +1709,7 @@ function drawTimeline(page) {
           sel.kind === 'video' ? nudge('Start ½s later', 0.5, 0) : null,
           nudge('End ½s sooner', 0, -0.5), nudge('End ½s later', 0, 0.5)),
         h('div', { class: 'btns', style: 'margin-top:6px' },
+          h('button', { onclick: () => { tlpSeek(starts[i]); tlpPlay(); } }, '▶ Play from here'),
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
           h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
           h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),

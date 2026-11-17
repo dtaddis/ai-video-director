@@ -119,6 +119,8 @@ def _ingest(proj: Project) -> None:
     result = run(con, proj.sources, _track, proj.settings.get("date_from") or None, proj.settings.get("date_to") or None)
     console.print(f"Found {result['found']} files: {result['new_or_changed']} new or changed, "
                   f"{result['duplicates']} duplicates, {result['outside']} outside the project's dates, {result['missing']} no longer on disk")
+    for why in result["unreachable"]:
+        console.print(f"[yellow]Skipped for now: {why} Its files keep what was learned about them and are analysed once it can be read.[/yellow]")
     con.close()
 
 

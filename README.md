@@ -48,7 +48,8 @@ It opens in your browser and is served only to this computer.
   ● Plot character, ○ Extra. The film favours moments with the highest-ranked people.
 - **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. Then
   render, or export for Resolve.
-- **Timeline** – the film left to right, with zoom. Drag a shot to slide it earlier or later, drag its ends to trim,
+- **Timeline** – the film left to right, with zoom. Press *Play* (or Space) to watch it with the music, and click the time
+  ruler to jump. Drag a shot to slide it earlier or later, drag its ends to trim,
   click it to lock or remove it. *Rebuild* refills the film around your changes and never brings back what you removed.
 - **Photos** – photo highlights: the best few photos of each day, week, month or year (five a month makes a calendar).
 

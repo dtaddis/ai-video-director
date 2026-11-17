@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import archive, db, edit, highlights, pipeline, render
+from . import archive, db, drives, edit, highlights, pipeline, render
 from . import events as events_mod
 from . import ingest as ingest_mod
 from . import people as people_mod
@@ -339,6 +339,18 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         p.save()
         return get_state()
 
+    @app.get("/music/{index}")
+    def music_file(index: int):
+        """One of the project's music tracks, for playing the timeline. Only tracks in the project, by position."""
+        p = proj()
+        if not 0 <= index < len(p.music):
+            raise HTTPException(404, "No such track.")
+        why = drives.problem(p.music[index])
+        if why:
+            raise HTTPException(404, why)
+        f = Path(p.music[index])
+        return FileResponse(f, media_type=mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+
     @app.post("/api/music/upload")
     async def upload_music(request: Request, name: str):
         """Take a dropped audio file and keep a copy with the project (a web page cannot say where a dropped file lives)."""
@@ -374,7 +386,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         if sys.platform == "win32":
             import string
 
-            roots += [(Path(f"{letter}:/"), 2) for letter in string.ascii_uppercase if Path(f"{letter}:/").exists()]
+            roots += [(Path(f"{letter}:/"), 2) for letter in string.ascii_uppercase if drives.exists(f"{letter}:/")]
         matches, deadline = [], time.time() + 8
 
         def search(folder: Path, depth: int) -> None:
@@ -392,7 +404,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
         seen = set()
         for root, depth in roots:
-            if root.exists() and root not in seen and len(matches) < 2:
+            if drives.exists(root) and root not in seen and len(matches) < 2:
                 seen.add(root)
                 search(root, depth)
         if len(matches) != 1:
@@ -605,8 +617,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         r = media_row(c, media_id)
         c.close()
         path = Path(r["path"])
-        if not path.is_file():
-            raise HTTPException(404, "The file is no longer on disk.")
+        why = drives.problem(path)
+        if why:
+            raise HTTPException(404, why)
         if r["kind"] == "photo" and path.suffix.lower() not in BROWSER_IMAGES:
             # Browsers cannot show HEIC or TIFF: convert once and keep the result.
             from PIL import Image, ImageOps

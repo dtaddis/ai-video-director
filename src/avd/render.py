@@ -9,7 +9,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, db, edit
+from . import audio, db, drives, edit
 from .project import Project
 
 Progress = Callable[[float, str], None]
@@ -412,6 +412,9 @@ def render(con: sqlite3.Connection, proj: Project, out: Path, size: tuple[int, i
     shots, total = timeline(con, proj, out.parent, size)
     if not shots:
         raise ValueError("There is no edit yet. Build one first.")
+    unreadable = drives.summarise([s.path for s in shots if s.kind != "card"])
+    if unreadable:
+        raise FileNotFoundError(unreadable)
     if max_seconds:
         limit = int(max_seconds * fps)
         shots = [s for s in shots if s.start < limit]

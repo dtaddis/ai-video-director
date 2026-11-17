@@ -13,7 +13,7 @@ from .project import Project
 
 
 def run_visual(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None, faces: bool = True) -> dict:
-    todo = db.pending(con, "visual")[:limit]
+    todo = db.pending(con, "visual", readable=True)[:limit]
     if not todo:
         return {"processed": 0, "failed": 0}
     if faces:
@@ -60,7 +60,7 @@ def _store_visual(con: sqlite3.Connection, res: dict) -> None:
 
 def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None,
                say: Callable[[str], None] = lambda s: None) -> dict:
-    todo = db.pending(con, "speech", "kind = 'video' AND has_audio = 1")[:limit]
+    todo = db.pending(con, "speech", "kind = 'video' AND has_audio = 1", readable=True)[:limit]
     if not todo:
         return {"processed": 0, "failed": 0, "segments": 0}
     from . import speech, voices

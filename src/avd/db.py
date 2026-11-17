@@ -202,14 +202,26 @@ def reset_media(con: sqlite3.Connection, media_id: int) -> None:
         con.execute(f"DELETE FROM {table} WHERE media_id = ?", (media_id,))
 
 
-def pending(con: sqlite3.Connection, stage: str, where: str = "1") -> list[sqlite3.Row]:
-    return con.execute(
+def pending(con: sqlite3.Connection, stage: str, where: str = "1", readable: bool = False) -> list[sqlite3.Row]:
+    """Files still to go through a stage. `readable` leaves out those on a drive that is locked
+    or unplugged, so they wait for it instead of being recorded as failures."""
+    rows = con.execute(
         f"""SELECT * FROM media WHERE {ACTIVE} AND {where}
             AND id NOT IN (SELECT media_id FROM done WHERE stage = ?)
             AND id NOT IN (SELECT media_id FROM failed WHERE stage = ?)
             ORDER BY captured_at, id""",
         (stage, stage),
     ).fetchall()
+    if readable:
+        from .drives import drive_problem
+
+        anchors: dict[str, bool] = {}
+        for r in rows:
+            anchor = Path(r["path"]).anchor
+            if anchor not in anchors:
+                anchors[anchor] = drive_problem(r["path"]) is None
+        rows = [r for r in rows if anchors[Path(r["path"]).anchor]]
+    return rows
 
 
 def mark_done(con: sqlite3.Connection, media_id: int, stage: str) -> None:
