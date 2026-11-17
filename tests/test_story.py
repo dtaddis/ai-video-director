@@ -146,3 +146,24 @@ def test_trimming_a_shot_keeps_its_cutaways_in_step(film):  # noqa: F811
     client.post("/api/edit/covers", json={"id": it["id"], "index": 0})
     it = next(i for i in client.get("/api/edit").json()["items"] if i["id"] == talk["id"])
     assert it["covers"] == [] and it["manual"]
+
+
+def test_the_app_sees_what_a_direct_run_wrote(film):  # noqa: F811
+    """Directing runs in its own process and saves the story into the project file; the app,
+    which has the project open, must show that and not save its older copy over it."""
+    import os
+    from fastapi.testclient import TestClient
+    from avd import server
+    from avd.project import Project
+
+    proj, con, first = film
+    client = TestClient(server.create_app(proj.root.parent, proj))
+    assert client.get("/api/edit").json()["settings"].get("story") in (None, "")
+    other = Project.load(proj.root)  # the directing process
+    other.settings["story"] = "A day out, told by the people in it."
+    other.save()
+    cfg = proj.root / "project.json"
+    os.utime(cfg, ns=(cfg.stat().st_mtime_ns + 10**9,) * 2)  # make sure the change is visible on coarse clocks
+    assert client.get("/api/edit").json()["settings"]["story"] == "A day out, told by the people in it."
+    client.post("/api/settings", json={"mood": "calm"})
+    assert Project.load(proj.root).settings["story"] == "A day out, told by the people in it."

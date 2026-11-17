@@ -219,6 +219,17 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def proj() -> Project:
         if state["project"] is None:
             raise HTTPException(409, "No project is open.")
+        # Directing runs as its own process and writes what it decided (the story, the script's
+        # outline) into the project file. Pick that up, or the app shows, and later saves back,
+        # settings from before the run.
+        cfg = state["project"].root / CONFIG_NAME
+        try:
+            stamp = cfg.stat().st_mtime_ns
+            if state.get("loaded") != (state["project"].root, stamp):
+                state["project"] = Project.load(state["project"].root)
+                state["loaded"] = (state["project"].root, stamp)
+        except (OSError, ValueError):
+            pass  # moved, or caught half-written: keep what is open
         if state.get("remembered") != state["project"].root:  # whichever project is in use is the one reopened next time
             remember(state["project"])
             state["remembered"] = state["project"].root

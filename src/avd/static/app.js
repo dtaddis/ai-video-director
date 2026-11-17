@@ -1210,7 +1210,9 @@ function drawFilm(page) {
       'It follows the length, mood and notes on the Project tab and the ranks on the People tab. Fine-tune the result on the Timeline tab.'),
     h('div', { class: 'card' }, h('h2', {}, 'Direct'),
       h('div', { id: 'smartBox' }),
-      settings.story ? h('p', { style: 'margin-bottom:0' }, h('b', {}, 'The story it sees: '), settings.story) : null),
+      // A story film's outline comes with its script, shown below; this is for highlights.
+      settings.story && !(F.data.script && F.data.script.passages.length)
+        ? h('p', { style: 'margin-bottom:0' }, h('b', {}, 'The story it sees: '), settings.story) : null),
     items.length ? h('p', { class: 'dim' }, `The film now: ${(stats.seconds / 60).toFixed(1)} minutes of shots${cardSecs ? ` plus ${cardSecs} seconds of title cards` : ''} · ${num(stats.items)} shots · ` +
       `${pct('broll')} video over music · ${pct('talk')} speech · ${pct('photo')} photos`) : null);
   if (!items.length) {
