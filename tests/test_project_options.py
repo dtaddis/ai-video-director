@@ -305,3 +305,17 @@ def test_sliding_a_shot_along_the_timeline(client):
     rebuilt = client.post("/api/edit/build", json={}).json()["items"]
     assert rebuilt[0]["media_id"] == media and rebuilt[0]["manual"] is True
     assert client.post("/api/edit/move", json={"id": 99999, "to": 0}).status_code == 404
+
+
+def test_the_app_reopens_the_project_used_last(client, tmp_path):
+    from avd.project import find_project
+
+    client.get("/api/library")  # using a project notes it as the one in use
+    client.post("/api/projects", json={"name": "Second Film"})
+    client.get("/api/state")
+    with pytest.raises(FileNotFoundError):
+        find_project(None, tmp_path / "nowhere")
+    assert find_project(None, tmp_path).name == "Second Film"  # two projects: the one in use
+    client.post("/api/open", json={"slug": "film"})
+    client.get("/api/library")
+    assert find_project(None, tmp_path).name == "Test Film"

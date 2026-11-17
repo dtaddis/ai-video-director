@@ -21,7 +21,7 @@ from . import events as events_mod
 from . import ingest as ingest_mod
 from . import people as people_mod
 from .media import AUDIO_EXT
-from .project import CONFIG_NAME, Project, slugify
+from .project import CONFIG_NAME, Project, remember, slugify
 from .runlock import is_running
 
 STATIC = Path(__file__).parent / "static"
@@ -203,6 +203,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def proj() -> Project:
         if state["project"] is None:
             raise HTTPException(409, "No project is open.")
+        if state.get("remembered") != state["project"].root:  # whichever project is in use is the one reopened next time
+            remember(state["project"])
+            state["remembered"] = state["project"].root
         return state["project"]
 
     def con():

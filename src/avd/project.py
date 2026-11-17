@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_NAME = "project.json"
+LAST_USED = ".last"  # in the projects folder: the name of the project worked on most recently
 
 DEFAULT_SETTINGS = {
     "whisper_model": "auto",  # auto = large-v3-turbo on GPU, small on CPU
@@ -114,7 +115,20 @@ def find_project(path: Path | None, cwd: Path | None = None) -> Project:
     candidates = sorted(p.parent for p in (cwd / "projects").glob(f"*/{CONFIG_NAME}"))
     if len(candidates) == 1:
         return Project.load(candidates[0])
+    last = cwd / "projects" / LAST_USED
+    if candidates and last.exists():  # several projects: carry on with the one used most recently
+        chosen = cwd / "projects" / last.read_text(encoding="utf-8").strip()
+        if chosen in candidates:
+            return Project.load(chosen)
     if not candidates:
         raise FileNotFoundError('No project found. Create one with: avd new "My Video"')
     names = ", ".join(c.name for c in candidates)
     raise FileNotFoundError(f"Several projects found ({names}). Pick one with --project projects/<name>")
+
+
+def remember(proj: Project) -> None:
+    """Note this project as the one in use, so the app reopens it next time."""
+    try:
+        (proj.root.parent / LAST_USED).write_text(proj.root.name, encoding="utf-8")
+    except OSError:
+        pass
