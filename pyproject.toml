@@ -18,6 +18,8 @@ dependencies = [
     # GPU speech recognition (CTranslate2 needs cuBLAS + cuDNN 9 at runtime)
     "nvidia-cublas-cu12; sys_platform != 'darwin'",
     "nvidia-cudnn-cu12>=9,<10; sys_platform != 'darwin'",
+    "anthropic>=1",
+    "openai>=1",
 ]
 
 [project.scripts]

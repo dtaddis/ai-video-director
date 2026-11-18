@@ -83,13 +83,15 @@ any other address unless you switch that on yourself. The planning step uses tex
 it also runs locally by default, and can be pointed at any OpenAI-compatible service with `planner_url` in the
 project's settings if you prefer a larger model and accept that text leaving your machine.
 
-**Planning with Claude (optional).** In the Project tab, *Who plans the film* can be set to Claude. The app asks
-first, then sends Anthropic the words only: transcripts, the descriptions this computer wrote, file names, dates,
-the names you gave people and your notes. No photo, video, frame or sound is ever sent; watching stays local.
-Claude reads the whole of a long trip at once, so it can build the story across all of it. It needs Anthropic's
-Python package (`uv add anthropic`) and an API key: paste one in the Project tab (kept in `~/.config/avd`, never in a
-project), set `ANTHROPIC_API_KEY`, or sign in with `ant auth login`. Anthropic charges your account; answers are
-remembered, so running Direct again costs nothing unless something changed.
+**Planning with Claude or OpenAI (optional).** In the Project tab, *Who plans the film* can be set to Claude or to
+an OpenAI model. The app asks first, then sends that company the words only: transcripts, the descriptions this
+computer wrote, file names, dates, the names you gave people and your notes. No photo, video, frame or sound is
+ever sent; watching stays local. Either reads the whole of a long trip at once, so it can build the story across
+all of it. Both packages come with the app (`anthropic`, `openai`). Each service needs its own API key: paste it in
+the Project tab (kept in `~/.config/avd`, never in a project), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`
+(for Claude, `ant auth login` also works). Claude's models are chosen from a list. For OpenAI, type any model name,
+or pick one from the list OpenAI gives once a key is to hand (asking sends only the key). The service charges your
+account; answers are remembered, so running Direct again costs nothing unless something changed.
 
 ## Requirements and models
 

@@ -1162,25 +1162,31 @@ async function renderFilm() {
   pollSmart();
 }
 
-// Who plans the film: a model on this computer (the default, nothing leaves it), or Claude in the
-// cloud, which reads the words only: transcripts, descriptions written here, dates and your notes.
-const CLOUD_WARNING = 'Planning with Claude sends text to Anthropic: every word transcribed from your videos, the descriptions this computer wrote of your clips and photos, file names, dates, the names you gave people, and your notes about the film. '
-  + 'No photo, video, frame or sound is ever sent: watching stays on this computer. Anthropic charges your account for each Direct; answers are remembered, so running it again costs nothing unless something changed.';
+// Who plans the film: a model on this computer (the default, nothing leaves it), or Claude or an
+// OpenAI model in the cloud, which read the words only: transcripts, descriptions written here, dates and your notes.
+const CLOUDS = {
+  claude: { name: 'Claude', company: 'Anthropic', keyHint: 'sign in with `ant auth login`' },
+  openai: { name: 'OpenAI', company: 'OpenAI', keyHint: 'create one at platform.openai.com' },
+};
+const cloudWarning = c => `Planning with ${c.name} sends text to ${c.company}: every word transcribed from your videos, the descriptions this computer wrote of your clips and photos, file names, dates, the names you gave people, and your notes about the film. `
+  + `No photo, video, frame or sound is ever sent: watching stays on this computer. ${c.company} charges your account for each Direct; answers are remembered, so running it again costs nothing unless something changed.`;
 
 function plannerPicker(set, save) {
-  const cloud = set.planner_provider === 'claude';
+  const provider = CLOUDS[set.planner_provider] ? set.planner_provider : 'local';
   const where = h('select', { 'aria-label': 'Where the film is planned', style: 'max-width:420px', onchange: async e => {
-    if (e.target.value === 'claude') {
-      const ok = await ask(CLOUD_WARNING, ['Use Claude', 'Cancel']);
-      if (!ok) { e.target.value = 'local'; return; }
+    const c = CLOUDS[e.target.value];
+    if (c) {
+      const ok = await ask(cloudWarning(c), [`Use ${c.name}`, 'Cancel']);
+      if (!ok) { e.target.value = provider; return; }
     }
     save({ planner_provider: e.target.value }).then(() => show('setup'));
   } },
-    h('option', { value: 'local', selected: !cloud }, 'On this computer (private: nothing leaves it)'),
-    h('option', { value: 'claude', selected: cloud }, 'Claude, in the cloud (reads the words only, never the pictures)'));
+    h('option', { value: 'local', selected: provider === 'local' }, 'On this computer (private: nothing leaves it)'),
+    h('option', { value: 'claude', selected: provider === 'claude' }, 'Claude, in the cloud (reads the words only, never the pictures)'),
+    h('option', { value: 'openai', selected: provider === 'openai' }, 'OpenAI, in the cloud (reads the words only, never the pictures)'));
   const field = h('label', { class: 'field', style: 'margin-bottom:0' }, 'Who plans the film', where);
   const more = h('div', {});
-  if (!cloud) {
+  if (provider === 'local') {
     const select = h('select', { 'aria-label': 'Planning model', style: 'max-width:420px', onchange: e => save({ planner_model: e.target.value }) },
       h('option', { value: set.planner_model, selected: true }, set.planner_model));
     api('/api/models').then(({ models }) => {
@@ -1194,25 +1200,50 @@ function plannerPicker(set, save) {
       h('span', { class: 'dim small' }, 'Reads the descriptions and what was said, and directs the film. A larger model (qwen3:30b, for example) makes better choices if your computer has the memory.')));
     return h('div', {}, field, more);
   }
-  more.append(h('p', { class: 'small', style: 'margin:8px 0' }, h('b', {}, 'Sent to Anthropic: '), 'transcripts, descriptions, file names, dates, names and your notes. ',
+  const c = CLOUDS[provider];
+  more.append(h('p', { class: 'small', style: 'margin:8px 0' }, h('b', {}, `Sent to ${c.company}: `), 'transcripts, descriptions, file names, dates, names and your notes. ',
     h('b', {}, 'Never sent: '), 'photos, video, frames or sound.'));
   const status = h('span', { class: 'dim small' }, '');
-  const keyIn = h('input', { type: 'password', autocomplete: 'off', placeholder: 'Paste an Anthropic API key', style: 'width:280px', 'aria-label': 'Anthropic API key' });
-  const showKey = k => { status.textContent = k === 'saved' ? 'A key is saved in your user folder (not in the project).' : k === 'environment' ? 'Using the ANTHROPIC_API_KEY set on this computer.' : 'No key saved. Paste one, set ANTHROPIC_API_KEY, or sign in with `ant auth login`.'; };
-  const modelSel = h('select', { 'aria-label': 'Claude model', style: 'max-width:420px', onchange: e => save({ cloud_model: e.target.value }) });
-  api('/api/models').then(m => {
-    modelSel.replaceChildren(...m.cloud.map(c => h('option', { value: c.id, selected: c.id === m.cloud_model }, `${c.name}: ${c.about}`)));
-    showKey(m.key);
-  }).catch(() => {});
+  const keyIn = h('input', { type: 'password', autocomplete: 'off', placeholder: `Paste an ${c.company} API key`, style: 'width:280px', 'aria-label': `${c.company} API key` });
+  let env = '';
+  const showKey = k => {
+    status.textContent = k === 'saved' ? 'A key is saved in your user folder (not in the project).'
+      : k === 'environment' ? `Using the ${env} set on this computer.`
+      : `No key saved. Paste one, set ${env || 'the key'} on this computer, or ${c.keyHint}.`;
+  };
+  // Claude's models are a short fixed list; OpenAI renames its models often, so pick from its list or type a name.
+  const modelField = provider === 'claude'
+    ? h('select', { 'aria-label': 'Claude model', style: 'max-width:420px', onchange: e => save({ cloud_model: e.target.value }) })
+    : h('input', { type: 'text', list: 'openai-models', value: set.openai_model || '', style: 'width:280px', 'aria-label': 'OpenAI model', spellcheck: 'false',
+      onchange: e => save({ openai_model: e.target.value }).catch(err => toast(err.message)) });
+  const options = h('datalist', { id: 'openai-models' });
+  const about = h('div', { class: 'dim small', style: 'margin-top:4px' }, '');
+  const fill = m => {
+    const cl = m.clouds[provider];
+    env = cl.env;
+    if (provider === 'claude') {
+      modelField.replaceChildren(...cl.models.map(x => h('option', { value: x.id, selected: x.id === cl.model }, `${x.name}: ${x.about}`)));
+    } else {
+      options.replaceChildren(...cl.models.map(x => h('option', { value: x.id }, x.about)));
+      about.textContent = cl.models.length > 1
+        ? `${cl.models.length - 1} more listed by OpenAI for your account. Choose one, or type any model name.`
+        : 'Type any OpenAI model name, or save a key to list the ones your account can use.';
+    }
+    showKey(cl.key);
+  };
+  const refresh = () => api('/api/models').then(fill).catch(() => {});
+  refresh();
+  const keyCall = async key => {
+    try { await api('/api/cloud/key', { key, provider }); keyIn.value = ''; refresh(); } catch (err) { toast(err.message); }
+  };
   more.append(
-    h('label', { class: 'field', style: 'margin:6px 0 0' }, 'Claude model', modelSel),
+    h('label', { class: 'field', style: 'margin:6px 0 0' }, `${c.name} model`, modelField, options),
+    provider === 'openai' ? about : '',
     h('div', { class: 'toolbar', style: 'margin:8px 0 0' }, keyIn,
-      h('button', { onclick: async () => {
-        try { showKey((await api('/api/cloud/key', { key: keyIn.value })).key); keyIn.value = ''; } catch (err) { toast(err.message); }
-      } }, 'Save key'),
-      h('button', { onclick: async () => { try { showKey((await api('/api/cloud/key', { key: null })).key); } catch (err) { toast(err.message); } } }, 'Forget key')),
+      h('button', { onclick: () => keyCall(keyIn.value) }, 'Save key'),
+      h('button', { onclick: () => keyCall(null) }, 'Forget key')),
     status,
-    h('p', { class: 'dim small', style: 'margin:6px 0 0' }, 'Claude reads all of what was said at once, so it can build the story across the whole trip. Watching the footage still happens on this computer.'));
+    h('p', { class: 'dim small', style: 'margin:6px 0 0' }, `${c.name} reads all of what was said at once, so it can build the story across the whole trip. Watching the footage still happens on this computer.`));
   return h('div', {}, field, more);
 }
 
@@ -1393,7 +1424,7 @@ function drawSmart(r) {
   if (!box) return;
   const total = r.described + r.describe_pending;
   const where = r.planner_elsewhere
-    ? 'Clips and photos are watched on this computer. Planning sends text only (descriptions and transcripts, never pictures) to ' + (S.project.settings.planner_provider === 'claude' ? 'Anthropic.' : 'the service you configured.')
+    ? 'Clips and photos are watched on this computer. Planning sends text only (descriptions and transcripts, never pictures) to ' + (({ claude: 'Anthropic.', openai: 'OpenAI.' })[S.project.settings.planner_provider] || 'the service you configured.')
     : 'Everything runs on this computer.';
   const facts = `${num(r.described)} of ${num(total)} clips and photos described · ${num(r.events)} events read · ${num(r.voices)} voices found`;
   const steps = (r.stages || []).map(st => h('li', { class: st.state }, st.state === 'done' ? '✓ ' : st.state === 'now' ? '● ' : '○ ', st.label));

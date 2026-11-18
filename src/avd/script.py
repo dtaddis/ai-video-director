@@ -26,7 +26,7 @@ from . import llm, understand
 
 RULES_VERSION = "2"  # bump when the instructions below change, so stored answers are not reused
 PART_CHARS = 14000  # how much transcript and description the model reads at once
-CLOUD_PART_CHARS = 320000  # Claude reads the whole of a long trip at once (about 80,000 tokens)
+CLOUD_PART_CHARS = 320000  # Claude or OpenAI read the whole of a long trip at once (about 80,000 tokens)
 PAD_IN, PAD_OUT = 0.3, 0.5  # breathing room around a passage, seconds
 MAX_PASSAGE = 150.0  # seconds: longer than this is a lecture, not a passage
 
@@ -348,7 +348,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     """Both passes. Parts already read with the same content are not asked about again."""
     ep = llm.endpoint(settings, "planner")
     think = settings.get("planner_think")
-    parts, ref = material(con, CLOUD_PART_CHARS if ep.provider == "claude" else PART_CHARS)
+    parts, ref = material(con, CLOUD_PART_CHARS if ep.provider in llm.PROVIDERS else PART_CHARS)
     if not parts:
         raise ValueError("Nothing was said in the footage, so there is no script to write. Choose 'Highlights' instead.")
     salt = RULES_VERSION + ep.model + brief

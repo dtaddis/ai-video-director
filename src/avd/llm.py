@@ -24,25 +24,83 @@ CLOUD_MODELS = [
     ("claude-sonnet-5-5", "Claude Sonnet 5.5", "faster and about half the price"),
     ("claude-fable-5-2", "Claude Fable 5.2", "Anthropic's most capable, about twice the price"),
 ]
+OPENAI_URL = "https://api.openai.com/v1"
+# OpenAI renames its models often, so once a key is saved the app also asks OpenAI which it has.
+OPENAI_MODELS = [
+    ("gpt-5.1", "GPT-5.1", "a reasoning model that has stayed available; newer ones are listed once your key is saved"),
+]
+# The services that may plan a film from the words. They never see a picture.
+PROVIDERS = {
+    "claude": {"company": "Anthropic", "url": CLAUDE_URL, "file": "anthropic.key", "env": "ANTHROPIC_API_KEY",
+               "models": CLOUD_MODELS, "setting": "cloud_model"},
+    "openai": {"company": "OpenAI", "url": OPENAI_URL, "file": "openai.key", "env": "OPENAI_API_KEY",
+               "models": OPENAI_MODELS, "setting": "openai_model"},
+}
+MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
 
 
-def key_file() -> Path:
+def cloud_model(settings: dict, provider: str | None = None) -> str:
+    """The model that plans for this provider (the project's own choice, or the first offered)."""
+    info = PROVIDERS[provider or settings.get("planner_provider")]
+    return settings.get(info["setting"]) or info["models"][0][0]
+
+
+def key_file(provider: str = "claude") -> Path:
     """Where an API key typed into the app is kept: in your user folder, never in a project
     (projects are packed into files you may share)."""
-    return Path(os.environ.get("AVD_CONFIG") or Path.home() / ".config" / "avd") / "anthropic.key"
+    return Path(os.environ.get("AVD_CONFIG") or Path.home() / ".config" / "avd") / PROVIDERS[provider]["file"]
 
 
-def cloud_key() -> str | None:
-    """A key saved through the app. Without one, the Anthropic SDK finds its own: the
-    ANTHROPIC_API_KEY environment variable, or a profile from `ant auth login`."""
+def cloud_key(provider: str = "claude") -> str | None:
+    """A key saved through the app. Without one, the provider's SDK finds its own: the
+    ANTHROPIC_API_KEY or OPENAI_API_KEY environment variable (or, for Claude, `ant auth login`)."""
     try:
-        return key_file().read_text(encoding="utf-8").strip() or None
+        return key_file(provider).read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
 
 
-def save_cloud_key(key: str | None) -> None:
-    f = key_file()
+def key_status(provider: str) -> str | None:
+    """'saved', 'environment' or None: whether a key is to hand, never the key itself."""
+    return "saved" if cloud_key(provider) else "environment" if os.environ.get(PROVIDERS[provider]["env"]) else None
+
+
+_live: dict = {}
+
+
+def cloud_models(provider: str) -> list[dict]:
+    """The models offered for a provider, as [{id, name, about}]. For OpenAI, once a key is to
+    hand, the models its account can use are added (only the key is sent to ask)."""
+    offered = [{"id": m, "name": n, "about": a} for m, n, a in PROVIDERS[provider]["models"]]
+    if provider != "openai" or not key_status(provider):
+        return offered
+    import time
+
+    key = cloud_key(provider) or os.environ.get("OPENAI_API_KEY")
+    seen = _live.get(key)
+    if not seen or time.time() - seen[0] > 600:
+        seen = (time.time(), _openai_models(key))
+        _live[key] = seen
+    known = {m["id"] for m in offered}
+    return offered + [{"id": m, "name": m, "about": "listed by OpenAI"} for m in seen[1] if m not in known]
+
+
+def _openai_models(key: str) -> list[str]:
+    """Chat models this OpenAI account can use, newest-looking first; empty if OpenAI cannot be asked."""
+    try:
+        import openai
+
+        ids = [m.id for m in openai.OpenAI(api_key=key, timeout=8, max_retries=0).models.list()]
+    except Exception:  # noqa: BLE001  (no package, no network, a bad key: just offer the usual names)
+        return []
+    skip = ("audio", "realtime", "tts", "transcribe", "image", "embedding", "search", "instruct", "moderation", "codex", "-mini-", "nano")
+    ids = [i for i in ids if re.match(r"^(gpt-\d|o\d)", i) and not any(s in i for s in skip) and not re.search(r"-\d{4}-\d{2}-\d{2}$", i)]
+    return sorted(ids, key=lambda i: [int(n) for n in re.findall(r"\d+", i)][:2], reverse=True)
+
+
+def save_cloud_key(key: str | None, provider: str = "claude") -> None:
+    _live.clear()
+    f = key_file(provider)
     if not key:
         f.unlink(missing_ok=True)
         return
@@ -64,7 +122,7 @@ class Endpoint:
     model: str
     api_key: str | None = None
     allow_images: bool = True
-    provider: str = "ollama"  # 'ollama' or OpenAI-style by address, or 'claude' (Anthropic's API, text only)
+    provider: str = "ollama"  # 'ollama' or OpenAI-style by address; 'claude' or 'openai' (their own APIs, text only)
 
     @property
     def is_local(self) -> bool:
@@ -84,9 +142,10 @@ def endpoint(settings: dict, purpose: str) -> Endpoint:
         ep = Endpoint(local, settings["vision_model"])
         ep.allow_images = ep.is_local or bool(settings.get("allow_cloud_vision"))
         return ep
-    if settings.get("planner_provider") == "claude":
+    provider = settings.get("planner_provider")
+    if provider in PROVIDERS:
         # Only words ever go: transcripts, descriptions written on this computer, dates and your notes.
-        return Endpoint(CLAUDE_URL, settings.get("cloud_model") or CLOUD_MODELS[0][0], cloud_key(), allow_images=False, provider="claude")
+        return Endpoint(PROVIDERS[provider]["url"], cloud_model(settings), cloud_key(provider), allow_images=False, provider=provider)
     url = settings.get("planner_url") or local
     key = settings.get("planner_api_key") or os.environ.get("AVD_PLANNER_KEY")
     return Endpoint(url, settings["planner_model"], key, allow_images=False)
@@ -145,6 +204,8 @@ def chat(ep: Endpoint, system: str, user: str, images: list[bytes] | None = None
         raise LLMError(f"Refusing to send pictures to {urlparse(ep.url).netloc}: only a model on this computer may see your footage.")
     if ep.provider == "claude":
         return _claude(ep, system, user, schema, timeout)
+    if ep.provider == "openai":
+        return _openai(ep, system, user, schema, timeout)
     if ep.is_ollama:
         message = {"role": "user", "content": user}
         if images:
@@ -227,6 +288,45 @@ def _claude(ep: Endpoint, system: str, user: str, schema: dict | None, timeout: 
     if message.stop_reason == "max_tokens":
         raise LLMError("Claude's answer was too long and was cut off.")
     text = "".join(b.text for b in message.content if b.type == "text")
+    return parse_json(text) if schema else text.strip()
+
+
+def _openai(ep: Endpoint, system: str, user: str, schema: dict | None, timeout: float) -> dict | str:
+    """One question to an OpenAI model through OpenAI's SDK. Text only, like Claude."""
+    try:
+        import openai
+    except ImportError:
+        raise LLMError("Planning with OpenAI needs OpenAI's Python package. In the app's folder run: uv add openai") from None
+    body = {"model": ep.model, "max_completion_tokens": 64000,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "result", "schema": _claude_schema(schema), "strict": True}}
+    try:
+        client = openai.OpenAI(api_key=ep.api_key, timeout=max(timeout, 1200)) if ep.api_key else openai.OpenAI(timeout=max(timeout, 1200))
+        try:
+            reply = client.chat.completions.create(reasoning_effort="high", **body)  # planning a film is judgement work
+        except openai.BadRequestError as exc:
+            if "reasoning" not in str(exc).lower():
+                raise
+            reply = client.chat.completions.create(**body)  # a model that does not reason first
+    except openai.AuthenticationError:
+        raise LLMError("OpenAI did not accept the API key. Check it in the Project tab.") from None
+    except openai.PermissionDeniedError as exc:
+        raise LLMError(f"OpenAI refused this account: {exc.message}") from None
+    except openai.RateLimitError as exc:
+        raise LLMError(f"OpenAI is busy, or this account is out of credit or over its limit: {exc.message}") from None
+    except openai.APIStatusError as exc:
+        raise LLMError(f"OpenAI: {exc.status_code} {exc.message}") from None
+    except openai.APIConnectionError:
+        raise LLMError("Could not reach OpenAI. Check the internet connection.") from None
+    except openai.OpenAIError as exc:  # no key found, and the like
+        raise LLMError(f"OpenAI could not be used: {exc}") from None
+    choice = reply.choices[0]
+    if getattr(choice.message, "refusal", None):
+        raise LLMError("The OpenAI model declined to answer this part.")
+    if choice.finish_reason == "length":
+        raise LLMError("The OpenAI model's answer was too long and was cut off.")
+    text = choice.message.content or ""
     return parse_json(text) if schema else text.strip()
 
 

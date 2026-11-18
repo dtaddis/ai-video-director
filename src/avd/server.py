@@ -162,8 +162,9 @@ class Settings(BaseModel):
     telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
     story_share: float | None = None  # in a story, the share of the film that is people speaking
     planner_model: str | None = None
-    planner_provider: str | None = None  # 'local' | 'claude'
+    planner_provider: str | None = None  # 'local' | 'claude' | 'openai'
     cloud_model: str | None = None
+    openai_model: str | None = None
 
 
 class SplitRequest(BaseModel):
@@ -175,6 +176,7 @@ class SplitRequest(BaseModel):
 
 class CloudKey(BaseModel):
     key: str | None = None
+    provider: str = "claude"  # 'claude' | 'openai'
 
 
 class CoverRemove(BaseModel):
@@ -1004,18 +1006,23 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         """The planning models this computer has, for choosing one."""
         st = proj().settings
         return {"models": llm.local_models(st), "current": st["planner_model"],
-                "cloud": [{"id": m, "name": n, "about": a} for m, n, a in llm.CLOUD_MODELS],
-                "provider": st.get("planner_provider") or "local", "cloud_model": st.get("cloud_model") or llm.CLOUD_MODELS[0][0],
-                # Whether a key is to hand; never the key itself.
-                "key": "saved" if llm.cloud_key() else "environment" if os.environ.get("ANTHROPIC_API_KEY") else None}
+                "provider": st.get("planner_provider") or "local",
+                # For each cloud service: its models, the one chosen, and whether a key is to hand (never the key itself).
+                # OpenAI is asked for its list only while it is the one chosen.
+                "clouds": {p: {"company": info["company"], "env": info["env"], "model": llm.cloud_model(st, p), "key": llm.key_status(p),
+                               "models": llm.cloud_models(p) if p == st.get("planner_provider") else
+                               [{"id": m, "name": n, "about": a} for m, n, a in info["models"]]}
+                           for p, info in llm.PROVIDERS.items()}}
 
     @app.post("/api/cloud/key")
     def cloud_key(body: CloudKey):
-        """Keep an Anthropic API key in your user folder (not in the project), or forget it."""
+        """Keep an Anthropic or OpenAI API key in your user folder (not in the project), or forget it."""
+        if body.provider not in llm.PROVIDERS:
+            raise HTTPException(400, "Unknown service.")
         key = (body.key or "").strip()
         if key and (len(key) > 300 or not key.isprintable() or " " in key):
             raise HTTPException(400, "That does not look like an API key.")
-        llm.save_cloud_key(key or None)
+        llm.save_cloud_key(key or None, body.provider)
         return {"key": "saved" if key else None}
 
     @app.post("/api/edit/covers")
@@ -1091,8 +1098,12 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         changed = body.model_dump(exclude_unset=True)
         allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
                    "highlights_period": ("day", "week", "month", "year"), "frame_rate": (24, 25, 30, 50, 60),
-                   "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story"), "planner_provider": ("local", "claude"),
+                   "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story"), "planner_provider": ("local", *llm.PROVIDERS),
                    "cloud_model": tuple(m for m, *_ in llm.CLOUD_MODELS)}
+        if "openai_model" in changed:
+            changed["openai_model"] = (changed["openai_model"] or "").strip()
+            if not llm.MODEL_NAME.match(changed["openai_model"]):
+                raise HTTPException(400, "That is not a model name.")
         if "planner_model" in changed and not (0 < len((changed["planner_model"] or "").strip()) <= 100):
             raise HTTPException(400, "Choose a planning model.")
         limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
@@ -1154,8 +1165,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     events=c.execute("SELECT COUNT(*) FROM events_ai").fetchone()[0],
                     voices=c.execute("SELECT COUNT(*) FROM voices").fetchone()[0],
                     vision_model=p.settings["vision_model"],
-                    planner_model=(p.settings.get("cloud_model") or llm.CLOUD_MODELS[0][0]) if p.settings.get("planner_provider") == "claude" else p.settings["planner_model"],
-                    planner_elsewhere=bool(p.settings.get("planner_url")) or p.settings.get("planner_provider") == "claude")
+                    planner_model=llm.cloud_model(p.settings) if p.settings.get("planner_provider") in llm.PROVIDERS else p.settings["planner_model"],
+                    planner_elsewhere=bool(p.settings.get("planner_url")) or p.settings.get("planner_provider") in llm.PROVIDERS)
         c.close()
         return info
 
