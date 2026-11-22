@@ -252,7 +252,6 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
     st = proj.settings
     n = int(round(total_frames / fps * audio.SR))
     clips = np.zeros((n, 2), dtype=np.float32)
-    broll_gain = audio.db_to_gain(float(st["broll_gain_db"]))
     talk: list[tuple[float, float]] = []
     for i, s in enumerate(shots):
         t0, t1 = s.start / fps, (s.start + s.frames) / fps
@@ -260,7 +259,10 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
             talk.append((t0, t1))
         if s.has_audio and not s.quiet:
             seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
-            gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_cut_db=6.0) if s.role == "talk" else broll_gain
+            if s.role == "talk":  # level all the way through: no word too quiet, no shriek too loud
+                seg, gain = audio.level(seg, float(st["speech_db"])), 1.0
+            else:  # a trace of the clip's own sound under the music, at a steady level too
+                gain = audio.gain_to_reach(seg, float(st["speech_db"]) + float(st["broll_gain_db"]), max_boost_db=6.0, max_cut_db=40.0)
             nxt = shots[i + 1] if i + 1 < len(shots) else None
             seg = audio.fade_edges(seg, max(0.02, max(s.fade_in, s.xfade) / fps), max(0.02, max(s.fade_out, nxt.xfade if nxt else 0) / fps))
             a = int(round(t0 * audio.SR))

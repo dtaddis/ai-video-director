@@ -132,6 +132,46 @@ def gain_to_reach(audio: np.ndarray, target_db: float, max_boost_db: float = 15.
     return db_to_gain(change)
 
 
+def level(audio: np.ndarray, target_db: float, max_boost_db: float = 20.0, max_cut_db: float = 15.0,
+          ceiling_db: float = -2.0) -> np.ndarray:
+    """Speech brought to a steady level all the way through, not only on average: a voice
+    far from the phone is lifted, one right next to it or a shriek is brought down, and
+    pauses are left alone so background hiss is not pumped up. The gain moves smoothly
+    (down quickly, up slowly) so it is never heard working, and no peak is let past the ceiling."""
+    if len(audio) < SR // 5:
+        return audio * gain_to_reach(audio, target_db, max_boost_db, max_cut_db)
+    hop = SR // 20  # 50 ms
+    n = len(audio) // hop
+    mono = np.abs(audio[: n * hop]).max(axis=1) if audio.ndim == 2 else np.abs(audio[: n * hop])
+    power = ((audio[: n * hop] ** 2).mean(axis=1) if audio.ndim == 2 else audio[: n * hop] ** 2).reshape(n, hop).mean(axis=1)
+    # Loudness over the last 0.4 s, so a word is judged whole rather than syllable by syllable.
+    k = 8
+    smooth = np.convolve(power, np.ones(k) / k, mode="same")
+    block_db = 10 * np.log10(np.maximum(smooth, 1e-12))
+    overall = target_db - loudness_db(audio)
+    want = np.clip(target_db - block_db, -max_cut_db, max_boost_db)
+    want = 0.2 * np.clip(overall, -max_cut_db, max_boost_db) + 0.8 * want  # most of the way, never flattened
+    quiet = block_db < target_db - 30  # a pause or silence: hold the gain
+    peak_db = 20 * np.log10(np.maximum(mono.reshape(n, hop).max(axis=1), 1e-9))
+    gain = np.empty(n, dtype=np.float64)
+    g = float(np.clip(overall, -max_cut_db, max_boost_db))
+    down, up = 1 - np.exp(-1 / 2.0), 1 - np.exp(-1 / 16.0)  # about 0.1 s down, 0.8 s up
+    for i in range(n):
+        if not quiet[i]:
+            g += (want[i] - g) * (down if want[i] < g else up)
+        gain[i] = g
+    # The ceiling: look ahead a little so a shriek is caught as it starts, not after.
+    room = ceiling_db - peak_db
+    ahead = np.minimum.reduce([np.roll(room, -s) for s in range(3)])
+    ahead[-2:] = room[-2:]
+    gain = np.minimum(gain, ahead)
+    gain = np.minimum.reduce([gain, np.roll(gain, 1), np.roll(gain, -1)])  # no click where the limiter grabs
+    centres = (np.arange(n) + 0.5) * hop
+    per_sample = np.interp(np.arange(len(audio)), centres, gain)
+    out = audio * (10 ** (per_sample / 20)).astype(np.float32)[:, None] if audio.ndim == 2 else audio * (10 ** (per_sample / 20)).astype(np.float32)
+    return out.astype(np.float32)
+
+
 def write_wav(path: Path, audio: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as w:

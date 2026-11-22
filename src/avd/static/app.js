@@ -990,6 +990,14 @@ function renderSetup() {
       h('span', {}, h('input', { type: 'range', min: lo, max: hi, step: 1, value: set[key], 'aria-label': label,
         oninput: e => { shown.textContent = `${e.target.value} dB`; }, onchange: e => save({ [key]: +e.target.value }) }), ' ', shown));
   };
+  // A share of the film, as a slider that says what it means while you drag it.
+  const share = (key, label, lo, hi, fallback, says) => {
+    const pct = Math.round(((set[key] ?? fallback) || 0) * 100);
+    const shown = h('span', { class: 'dim small' }, says(pct));
+    return h('label', { class: 'field level' }, label,
+      h('span', {}, h('input', { type: 'range', min: lo, max: hi, step: 1, value: pct, 'aria-label': label,
+        oninput: e => { shown.textContent = says(+e.target.value); }, onchange: e => save({ [key]: +e.target.value / 100 }) }), ' ', shown));
+  };
   const saveProject = async ask => {
     let path;
     if (ask) {
@@ -1062,13 +1070,10 @@ function renderSetup() {
           onchange: e => save({ telling: e.target.value }).then(() => show('setup')) },
           h('option', { value: 'highlights', selected: set.telling !== 'story' }, 'Highlights: the best moments, set to music'),
           h('option', { value: 'story', selected: set.telling === 'story' }, 'A story told through what is said (documentary, tour, vlog)'))),
-      set.telling === 'story'
-        ? h('label', { class: 'field' }, 'Speech and pictures',
-          h('span', {}, 'About ', h('input', { type: 'number', min: 20, max: 90, step: 5, value: Math.round((set.story_share || 0.6) * 100), style: 'width:70px', 'aria-label': 'Share of the film that is people speaking, per cent',
-            onchange: e => save({ story_share: Math.max(20, Math.min(90, +e.target.value || 60)) / 100 }) }), ' % of the film is people speaking; pictures over music carry the rest'))
-        : h('label', { class: 'field' }, 'Photos and video',
-          h('span', {}, 'About ', h('input', { type: 'number', min: 0, max: 60, step: 1, value: Math.round(set.photo_share * 100), style: 'width:70px', 'aria-label': 'Share of the film given to photos, per cent',
-            onchange: e => save({ photo_share: Math.max(0, Math.min(60, +e.target.value || 0)) / 100 }) }), ' % of the film is photos; the rest is video')),
+      ...(set.telling === 'story'
+        ? [share('story_share', 'Speech and pictures', 20, 90, 0.6, v => `${v} % people speaking · ${100 - v} % pictures over music`)]
+        : [share('photo_share', 'Photos and video', 0, 60, 0.1, v => `${v} % photos · ${100 - v} % video`),
+           share('speech_share', 'Speech and music', 0, 60, 0.22, v => `${v} % people talking · ${100 - v} % music (it dips under the talking)`)]),
       set.telling === 'story' ? h('p', { class: 'dim small', style: 'margin-top:-4px' },
         'The planning model reads every line that was said, with its exact time, picks whole passages (an explanation from its start to its end), and writes them into a script. ',
         'Long passages cut away to the pictures being talked about while the words carry on.') : null,

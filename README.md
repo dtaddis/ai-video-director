@@ -39,7 +39,8 @@ across versions.
   someone off, only the music is heard. Long passages cut away to the pictures being
   talked about while the words carry on; pictures over music carry the film from one place to the next.
 - **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Speech
-  is brought up to a steady level and the music dips well under it. Events fade in and out; shots within an event
+  is levelled all the way through each shot (a far voice lifted, a shriek held back, never clipping) and the
+  music dips well under it. Sliders set how much of the film is photos and how much is people talking. Events fade in and out; shots within an event
   sometimes cross-fade.
 - **Output** – an MP4 at the resolution, shape (landscape, portrait, 4:3, 16:10, square), quality and codec (H.264,
   H.265, AV1, MPEG-4) you choose, and a timeline (FCPXML) that DaVinci Resolve opens with every shot still editable.
