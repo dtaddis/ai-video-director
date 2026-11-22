@@ -5,8 +5,11 @@ sentence boundaries, steady well-lit stretches of video, and photos. `plan` then
 shares the film's running time out across the year's events and fills each share
 with the best candidates, mixing speech, video over music, and photos.
 
-Scores only use what analysis measured (sharpness, steadiness, who is in shot,
-how clearly someone speaks). Nothing here understands what is happening in a clip."""
+Shots are chosen for what happens in them. Where the vision model looked closely at a clip,
+its moments (an action and the reaction to it, cut as an editor would) come first; elsewhere,
+the instants where a reaction can be heard or something moves; then plain stretches scored on
+what analysis measured (sharpness, who is in shot, how clearly someone speaks). Steadiness only
+rules out footage too shaky to watch: a present being opened is rarely filmed on a tripod."""
 from __future__ import annotations
 
 import json
@@ -42,6 +45,7 @@ class Candidate:
     # Pictures cut to while this shot's sound carries on: [{media_id, src_in, src_out, at}], `at`
     # being seconds into this shot. How a long explanation shows what it is talking about.
     covers: list = field(default_factory=list)
+    moment: str = ""  # what happens, beat by beat, when the shot was cut around a moment
 
     @property
     def seconds(self) -> float:
@@ -102,11 +106,14 @@ def broll_windows(sig, duration: float, cuts: list[float], speech: list[tuple[fl
         if mask.sum() < 3 or any(s < c < e for c in cuts):
             continue
         brightness = float(sig["brightness"][mask].mean())
-        steady = 1.0 / (1.0 + float(jitter[mask].mean()) / 0.05)
-        calm = 1.0 / (1.0 + float(np.median(speed[mask])) / 0.4)
+        # Only real shake counts against a stretch: a camera following the action is fine.
+        usable = 1.0 / (1.0 + (float(jitter[mask].mean()) / 0.15) ** 2)
+        whip = float(np.percentile(speed[mask], 90)) > 2.5  # a whip pan: nothing can be seen
+        if usable < 0.3 or whip:
+            continue
         out.append({
             "t0": float(s), "t1": float(e), "sharpness": float(np.median(sig["sharpness"][mask])),
-            "steady": steady * calm, "light": 1.0 if 40 < brightness < 220 else 0.5,
+            "steady": usable, "light": 1.0 if 40 < brightness < 220 else 0.5,
             "talk": _spans_overlap(s, e, speech),
         })
     return out
@@ -121,6 +128,8 @@ def _who(faces: list[tuple[float, float]], t0: float, t1: float) -> float:
 
 
 def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
+    from . import moments, sounds, understand
+
     media = con.execute(
         f"""SELECT m.*, v.sharpness, v.cuts, v.signals FROM media m JOIN visual v ON v.media_id = m.id
             WHERE {db.ACTIVE} AND (m.choice IS NULL OR m.choice != 'exclude') ORDER BY m.captured_at, m.id"""
@@ -141,6 +150,12 @@ def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
     def rank_of(values: list[float]):
         ordered = np.sort(np.array(values or [0.0]))
         return lambda x: float(np.searchsorted(ordered, x or 0.0)) / max(1, len(ordered))
+
+    cut = moments.shots_for(con)
+    heard_of: dict[int, list] = {}
+    for r in con.execute("SELECT media_id, t0, t1, label, score FROM sounds ORDER BY media_id, t0"):
+        heard_of.setdefault(r["media_id"], []).append(r)
+    described = understand.for_media(con)
 
     video_rank = rank_of([m["sharpness"] for m in media if m["kind"] == "video"])
     photo_rank = rank_of([m["sharpness"] for m in media if m["kind"] == "photo"])
@@ -177,7 +192,28 @@ def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
             continue
 
         found: list[Candidate] = []
+        taken: list[tuple[float, float]] = []
+        # Moments the vision model looked at closely, cut around the action and the reaction.
+        for s in cut.get(mid, []):
+            score = (0.45 + 0.4 * s.strength / 5 + 0.15 * ("reaction" in s.kinds)) * (0.8 + 0.2 * _who(seen, s.src_in, s.src_out))
+            found.append(Candidate(mid, "talk" if s.heard else "broll", s.src_in, s.src_out, score, when, event, moment=s.label,
+                                   text=" ".join(x["text"].strip() for x in said if x["t1"] > s.src_in and x["t0"] < s.src_out) if s.heard else ""))
+            taken.append((s.src_in, s.src_out))
+        if mid not in cut:
+            # Not looked at closely: cut on the instants where something can be heard or seen happening.
+            info = described.get(mid) or {}
+            for i in moments.instants(m, root, heard_of.get(mid, []), info.get("parts", []), m["signals"])[:3]:
+                if i.score < 0.8 or _spans_overlap(i.t - 1.5, i.t + 3.0, taken) > 0:
+                    continue
+                a, b = max(0.0, i.t - 1.5), min(duration, i.t + 3.0)
+                if b - a < 2.0:
+                    continue
+                score = (0.3 + 0.3 * min(1.0, i.score / 1.6) + 0.25 * _who(seen, a, b) + 0.15 * sharp)
+                found.append(Candidate(mid, "broll", a, b, score, when, event, moment="around " + ", ".join(i.why)))
+                taken.append((a, b))
         for t0, t1, confidence, words in talk_groups(said, duration):
+            if _spans_overlap(t0, t1, taken) > 0.5 * (t1 - t0):
+                continue  # already in a moment
             fit = 1.0 if 2.5 <= t1 - t0 <= 9.0 else 0.8
             score = (0.45 * confidence * min(1.0, words / 4) + 0.35 * _who(seen, t0, t1) + 0.2 * sharp) * fit
             words = " ".join(s["text"].strip() for s in said if s["t1"] > t0 and s["t0"] < t1)
@@ -188,11 +224,10 @@ def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
             windows = broll_windows(sig, duration, json.loads(m["cuts"] or "[]"), spoken_spans)
             scored = []
             for w in windows:
-                score = (0.3 * video_rank(w["sharpness"]) + 0.25 * w["steady"] + 0.45 * _who(seen, w["t0"], w["t1"])) * w["light"]
+                score = (0.35 * video_rank(w["sharpness"]) + 0.1 * w["steady"] + 0.45 * _who(seen, w["t0"], w["t1"])) * w["light"] * 0.9
                 if w["talk"] > 0.5:
                     score *= 0.7  # the sound is turned down here, and silent talking looks odd
                 scored.append((score, w))
-            taken: list[tuple[float, float]] = []
             for score, w in sorted(scored, key=lambda sw: -sw[0]):
                 if _spans_overlap(w["t0"], w["t1"], taken) > 0:
                     continue
@@ -309,6 +344,9 @@ def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = 
         role_spent[c.role] += c.seconds
 
     def shorten(c: Candidate, seconds: float) -> None:
+        if c.moment:  # keep the start: the setup and the action come first
+            c.src_out = c.src_in + seconds
+            return
         mid = (c.src_in + c.src_out) / 2  # keep the middle of the steady stretch
         c.src_in, c.src_out = mid - seconds / 2, mid + seconds / 2
 
@@ -320,8 +358,11 @@ def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = 
                 break
             if c.role != "broll" or c in chosen or clashes(c):
                 continue
-            want = min(c.seconds, 2.6 + 1.6 * min(1.0, c.score))  # stronger shots are held longer
+            # Stronger shots are held longer; a moment plays as it was cut, if there is room.
+            want = c.seconds if c.moment else min(c.seconds, 2.6 + 1.6 * min(1.0, c.score))
             length = min(room, c.seconds) if room - want < 2.0 else want
+            if c.moment and length < min(c.seconds, 3.0):
+                continue  # too little room to show a moment properly
             shorten(c, length)
             add(c)
             room -= length
@@ -409,15 +450,20 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
         take(c.media_id, c.src_in, c.src_out)
         for cv in c.covers:
             take(cv["media_id"], cv["src_in"], cv["src_out"])
-    broll = sorted((c for c in cands if c.role == "broll"), key=lambda c: -c.score)
+    # Pictures to cut to: stretches without speech, and moments (a reaction you hear plays with its sound).
+    broll = sorted((c for c in cands if c.role == "broll" or c.moment), key=lambda c: -c.score)
     by_media: dict[int, list[Candidate]] = {}
     for c in broll:
         by_media.setdefault(c.media_id, []).append(c)
 
     def window(mid: int, length: float) -> tuple[float, float] | None:
         """The best unused stretch of a clip, `length` long."""
-        for c in by_media.get(mid, []):
-            if c.seconds >= length - 0.5:
+        for c in sorted(by_media.get(mid, []), key=lambda c: (not c.moment, -c.score)):
+            if c.moment:  # cut to the moment as it starts: the action, then the reaction
+                a, b = c.src_in, min(c.src_out, c.src_in + max(length, min(c.seconds, length + 2.0)))
+                if b - a >= 2.0 and free(mid, a, b):
+                    return a, b
+            elif c.seconds >= length - 0.5:
                 mid_t = (c.src_in + c.src_out) / 2
                 a, b = max(c.src_in, mid_t - length / 2), min(c.src_out, mid_t + length / 2)
                 if free(mid, a, b):
@@ -433,6 +479,13 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
     for p in passages:
         if not free(p.media_id, p.src_in, p.src_out):
             continue  # you already have this stretch in the film
+        if getattr(p, "kind", "talk") == "moment":
+            # A moment the script chose: played as cut, with its own sound when there is a reaction to hear.
+            c = Candidate(p.media_id, "talk" if p.heard else "broll", p.src_in, p.src_out, 1.0 + p.rating / 5, p.when, p.event_id,
+                          text=p.text, moment=p.summary)
+            take(c.media_id, c.src_in, c.src_out)
+            talks.append(c)
+            continue
         c = Candidate(p.media_id, "talk", p.src_in, p.src_out, 1.0 + p.rating / 5, p.when, p.event_id, text=p.text)
         take(c.media_id, c.src_in, c.src_out)
         talks.append(c)
@@ -454,8 +507,10 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
         step = len(slots) / n
         for k, mid in enumerate(sources[:n]):
             span = window(mid, COVER_LEN)
-            if span is None:
+            room = c.seconds - slots[int(k * step)] - 1.0
+            if span is None or room < 2.0:
                 continue
+            span = (span[0], min(span[1], span[0] + room))
             take(mid, *span)
             c.covers.append({"media_id": mid, "src_in": round(span[0], 3), "src_out": round(span[1], 3), "at": round(slots[int(k * step)], 3)})
         c.covers.sort(key=lambda cv: cv["at"])
@@ -481,6 +536,17 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
         for b in pool:
             if seconds < 2.0:
                 break
+            if b.moment and b.seconds <= seconds + 1.0:
+                # A moment keeps its cut: in on the setup, out once the reaction has played.
+                a, e = b.src_in, b.src_out
+                if not free(b.media_id, a, e):
+                    continue
+                take(b.media_id, a, e)
+                picked.append(Candidate(b.media_id, b.role, a, e, b.score, b.when, b.event_id, text=b.text, moment=b.moment))
+                seconds -= b.seconds
+                continue
+            if b.role != "broll":
+                continue
             want = min(b.seconds, 2.6 + 1.6 * min(1.0, b.score))
             length = min(seconds, b.seconds) if seconds - want < 2.0 else want
             mid_t = (b.src_in + b.src_out) / 2
@@ -488,7 +554,7 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
             if not free(b.media_id, a, e):
                 continue
             take(b.media_id, a, e)
-            picked.append(Candidate(b.media_id, "broll", a, e, b.score, b.when, b.event_id))
+            picked.append(Candidate(b.media_id, "broll", a, e, b.score, b.when, b.event_id, moment=b.moment))
             seconds -= length
         return sorted(picked, key=lambda c: (c.when, c.media_id, c.src_in))
 
@@ -538,10 +604,10 @@ def order_key(c) -> tuple:
 def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
     con.execute("DELETE FROM edit_items")
     con.executemany(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at,
-          json.dumps(c.covers) if c.covers else None) for i, c in enumerate(items)],
+          json.dumps(c.covers) if c.covers else None, c.moment or None) for i, c in enumerate(items)],
     )
     con.commit()
 
@@ -600,7 +666,7 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
     """Plan the film afresh, keeping every item you adjusted by hand."""
     kept = [
         Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
-                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r))
+                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r), moment=r["moment"] or "")
         for r in load(con) if r["manual"]
     ]
     from . import director, script  # here, not at the top: they build on this module

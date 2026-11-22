@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -174,6 +174,10 @@ class SplitRequest(BaseModel):
     name: str | None = None  # who the others are; empty for someone not yet named
 
 
+class QuitRequest(BaseModel):
+    stop: bool = False  # also stop analysis, Direct or a render still running; otherwise they finish on their own
+
+
 class CloudKey(BaseModel):
     key: str | None = None
     provider: str = "claude"  # 'claude' | 'openai'
@@ -307,6 +311,33 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         state["project"] = Project.load(root)
         db.connect(state["project"].db_path).close()
         return get_state()
+
+    def busy() -> list[str]:
+        """What is still working in the background, in plain words."""
+        out = []
+        for key, what in (("run", "analysis"), ("direct", "Direct"), ("render", "a render")):
+            run = state.get(key)
+            if run is not None and run.poll() is None:
+                out.append(what)
+        return out
+
+    @app.post("/api/quit")
+    def quit_app(body: QuitRequest, tasks: BackgroundTasks):
+        """Close the app. Work still running in the background is stopped only if asked; left
+        alone, it finishes and the app shows the result next time it opens."""
+        working = busy()
+        if body.stop:
+            for key in ("run", "direct", "render"):
+                run = state.get(key)
+                if run is not None and run.poll() is None:
+                    run.terminate()
+        # After the answer has gone back, so the page hears that the app is closing.
+        tasks.add_task(getattr(app.state, "shutdown", None) or (lambda: None))
+        return {"quitting": True, "left_running": [] if body.stop else working}
+
+    @app.get("/api/busy")
+    def busy_now():
+        return {"busy": busy()}
 
     @app.post("/api/project/save")
     def save_project(body: ProjectFile):
@@ -877,7 +908,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
                 "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
-                "quiet": r["id"] in quiet,
+                "quiet": r["id"] in quiet, "moment": r["moment"] or "",
             })
         p = proj()
         keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
@@ -890,7 +921,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             if s:
                 # Tie each chapter and passage to the shot that plays it, where it is still in the film.
                 def item_for(pas) -> int | None:
-                    return next((it["id"] for it in items if it["media_id"] == pas.media_id and it["role"] == "talk"
+                    return next((it["id"] for it in items if it["media_id"] == pas.media_id and (it["role"] == "talk" or pas.kind == "moment")
                                  and min(it["src_out"], pas.src_out) - max(it["src_in"], pas.src_in) > 0.5 * pas.seconds), None)
                 by_id = {pas.id: pas for pas in s["passages"]}
                 written = {"outline": s["outline"], "approach": s.get("approach", ""), "model": s.get("model"), "problem": s.get("problem"),
@@ -946,15 +977,15 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             shots = []
             for r in rows:
                 length = r["src_out"] - r["src_in"]
-                pas = next((q for q in passages if q.media_id == r["media_id"] and r["role"] == "talk"
+                pas = next((q for q in passages if q.media_id == r["media_id"] and (r["role"] == "talk" or q.kind == "moment")
                             and min(r["src_out"], q.src_out) - max(r["src_in"], q.src_in) > 0.5 * q.seconds), None)
                 shot = {"id": r["id"], "at": round(at, 2), "seconds": round(length, 2), "role": r["role"], "kind": r["kind"],
                         "media_id": r["media_id"], "name": Path(r["path"]).name, "when": r["captured_at"], "src_in": r["src_in"],
-                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet,
+                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet, "moment": r["moment"] or "",
                         "shows": shows(r["media_id"], r["src_in"], r["src_out"]),
                         "said": said(r["media_id"], r["src_in"], r["src_out"]) if r["kind"] == "video" else "",
                         "chapter": chapter_at.get(pas.id) if pas else None,
-                        "passage": {"id": pas.id, "topic": pas.topic, "summary": pas.summary, "rating": pas.rating,
+                        "passage": {"id": pas.id, "topic": pas.topic, "summary": pas.summary, "rating": pas.rating, "kind": pas.kind,
                                     "why": reasons.get(pas.id, "")} if pas else None,
                         "covers": [{"at": cv["at"], "seconds": round(cv["src_out"] - cv["src_in"], 2), "media_id": cv["media_id"],
                                     "shows": shows(cv["media_id"], cv["src_in"], cv["src_out"])} for cv in edit.covers_of(r)]}

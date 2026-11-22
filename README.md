@@ -18,12 +18,22 @@ across versions.
 - **Watching** – a vision model (Qwen3-VL, through [Ollama](https://ollama.com)) looks at every clip and photo and
   notes what happens, the setting, the occasion and how interesting it is. Memes, forwards, screenshots and documents
   are recognised and left out.
+- **Moments** – a frame every few seconds is not enough to catch the first rip of the wrapping paper, so the app
+  looks again where it matters. A sound tagger hears laughter, shrieks, cheering, gasps, crying and paper tearing,
+  each to the half second. Around those instants (and bursts of movement, and the best moment the first look saw),
+  the vision model is shown frames 0.4 seconds apart and logs the beats: setup, action, reaction, payoff. Each beat
+  becomes a shot cut the way an editor would: in on the setup or just before the action, out once the reaction
+  has played and the laughter has died down, never in the middle of someone's sentence. A reaction you can hear plays
+  with its own sound. Shots are chosen for what happens in them; steadiness only rules out footage too shaky to watch.
+  For a highlights film the close look covers the most promising clips of each event; for a story film, the clips
+  the script wants to show and those where people can be heard reacting. Everything here stays on your computer.
 - **Directing** – a planning model reads those notes with the transcripts, your description of your family, the mood
   you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
 - **Story films** – for a tour, a documentary or a vlog, choose *A story told through what is said*. The planning
   model reads every line spoken, with its exact time, picks whole passages (an explanation from its first word to its
   last, moved onto sentence boundaries so nobody is cut off), and writes them into a script with an outline and
-  chapters. Pictures between passages never play a fragment of someone talking: where their own sound would cut
+  chapters. Moments (the action and the reaction, logged frame by frame) are offered to the script alongside the
+  passages, so the film can show an occasion instead of only talking about it. Pictures between passages never play a fragment of someone talking: where their own sound would cut
   someone off, only the music is heard. Long passages cut away to the pictures being
   talked about while the words carry on; pictures over music carry the film from one place to the next.
 - **The film** – speech cut on sentence boundaries, steady video over music, photos, and optional title cards. Speech
@@ -44,7 +54,7 @@ uv sync
 uv run avd app
 ```
 
-It opens in your browser and is served only to this computer.
+It opens in your browser and is served only to this computer. **Quit** (top right) closes it: it offers to save first, and asks whether anything still running should finish or stop.
 
 - **Project** – name, folders to search and the dates to use, desired length, mood, notes about your family, output
   settings, title cards, music. Press **Go** to analyse.
@@ -57,7 +67,7 @@ It opens in your browser and is served only to this computer.
 - **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. A story
   film shows its script: outline, chapters and each passage with what is said. Then render, or export for Resolve
   (cutaways go on the track above, so the speaker's shot and sound stay underneath). *Open the full script* shows the
-  whole film shot by shot (what is said, what is seen, every cutaway) with the planning model's approach, its reason
+  whole film shot by shot (what is said, what is seen, what happens in each moment, every cutaway) with the planning model's approach, its reason
   for each passage, and every passage it considered; save it as text if you like.
 - **Timeline** – the film left to right, with zoom. Press *Play* (or Space) to watch it with the music, and click the time
   ruler to jump. Drag a shot to slide it earlier or later, drag its ends to trim,
@@ -99,7 +109,8 @@ Python 3.11 or 3.12 and [uv](https://docs.astral.sh/uv/). An NVIDIA GPU makes tr
 without one, transcription falls back to the CPU.
 
 Downloaded on first use from their official sources and cached in `~/.cache/avd`: YuNet and SFace (face detection and
-recognition, from OpenCV Zoo), Whisper (via faster-whisper) and a WeSpeaker voice model (via sherpa-onnx).
+recognition, from OpenCV Zoo), Whisper (via faster-whisper), a WeSpeaker voice model and the CED-mini sound tagger
+(about 48 MB; both from sherpa-onnx's releases, checked against their published checksums).
 
 For *Let it direct*, install Ollama and pull the model (about 6 GB), which both watches and plans:
 

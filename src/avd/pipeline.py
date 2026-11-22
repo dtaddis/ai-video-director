@@ -98,6 +98,32 @@ def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
     return {"processed": len(todo) - failed, "failed": failed, "segments": segments}
 
 
+def run_sounds(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None) -> dict:
+    """Listen to every recording for laughter, shrieks, cheering, paper tearing and sudden noises."""
+    todo = db.pending(con, "sounds", "kind = 'video' AND has_audio = 1", readable=True)[:limit]
+    if not todo:
+        return {"processed": 0, "failed": 0, "sounds": 0}
+    from . import sounds, speech
+
+    model = sounds.tagger()
+    failed = found = 0
+    for r in track(todo, len(todo), "Listening for laughter and reactions"):
+        try:
+            audio = speech.decode_audio(r["path"])
+            heard = sounds.tag(model, audio) + sounds.sudden(audio)
+        except Exception as exc:
+            failed += 1
+            db.mark_failed(con, r["id"], "sounds", f"{type(exc).__name__}: {exc}")
+            continue
+        con.execute("DELETE FROM sounds WHERE media_id = ?", (r["id"],))
+        con.executemany("INSERT INTO sounds (media_id, t0, t1, label, score) VALUES (?, ?, ?, ?, ?)",
+                        [(r["id"], *h) for h in heard])
+        db.mark_done(con, r["id"], "sounds")
+        found += len(heard)
+        con.commit()
+    return {"processed": len(todo) - failed, "failed": failed, "sounds": found}
+
+
 def run_describe(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None,
                  say: Callable[[str], None] = lambda s: None) -> dict:
     """Have the vision model describe every clip and photo not yet described. Videos go first."""

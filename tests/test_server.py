@@ -202,3 +202,11 @@ def test_run_lock(tmp_path):
         assert is_running(tmp_path)
         assert not RunLock(tmp_path).acquire()
     assert not is_running(tmp_path)
+
+
+def test_quit_closes_the_app_and_says_what_carries_on(client):
+    closed = []
+    client.app.state.shutdown = lambda: closed.append(True)
+    assert client.get("/api/busy").json() == {"busy": []}
+    assert client.post("/api/quit", json={}).json() == {"quitting": True, "left_running": []}
+    assert closed == [True]  # told the server to stop, after answering

@@ -24,7 +24,7 @@ from typing import Callable
 
 from . import llm, understand
 
-RULES_VERSION = "2"  # bump when the instructions below change, so stored answers are not reused
+RULES_VERSION = "3"  # bump when the instructions below change, so stored answers are not reused
 PART_CHARS = 14000  # how much transcript and description the model reads at once
 CLOUD_PART_CHARS = 320000  # Claude or OpenAI read the whole of a long trip at once (about 80,000 tokens)
 PAD_IN, PAD_OUT = 0.3, 0.5  # breathing room around a passage, seconds
@@ -43,11 +43,11 @@ FILM_SCHEMA = llm.obj(
     reasons={"type": "array", "items": llm.obj(id={"type": "string"}, why={"type": "string"})},
     chapters={"type": "array", "items": llm.obj(at={"type": "string"}, title={"type": "string"})},
 )
-FILM_VERSION = "2"  # bump when the film instructions change; the parts already read are kept
+FILM_VERSION = "3"  # bump when the film instructions change; the parts already read are kept
 
 PART_SYSTEM = """You are the script editor of a film that is told mainly through what people say on camera.
 {brief}
-Below is part {part} of {parts} of the footage, in the order it was filmed. Each CLIP (c1, c2...) says when it was filmed, how long it is and what its pictures show, then lists every line spoken in it: a line id (L1, L2...), its time within the clip, and the words. A name in brackets is who is speaking, where known. Lines come from automatic transcription, so a few words may be wrong.
+Below is part {part} of {parts} of the footage, in the order it was filmed. Each CLIP (c1, c2...) says when it was filmed, how long it is and what its pictures show, then lists every line spoken in it: a line id (L1, L2...), its time within the clip, and the words. A name in brackets is who is speaking, where known. Lines come from automatic transcription, so a few words may be wrong. A clip's 'sounds' are sounds other than speech and when they were heard (laughter, shrieks, cheering, paper tearing): signs that something happened there, worth showing.
 
 Choose the passages worth putting in the film. A passage is a run of consecutive lines from ONE clip, given by its first line (start) and last line (end). It must make sense on its own: it begins where a thought, story or explanation begins and ends where it ends. Never stop in the middle of an explanation and never begin halfway through one. Most passages are 10 to 60 seconds; an explanation that holds together can run to two minutes.
 Choose: explanations and stories (what happened here, the history, striking facts and figures), first reactions on arriving somewhere, funny or moving moments, the person making the film speaking to the camera, and whatever the film's description above asks for.
@@ -73,7 +73,10 @@ Reply with:
 - script: the passage ids to use, in the order the film plays them. Keep to the order things happened unless moving a passage makes the story clearer (for example, a general explanation before the places it explains). Make each passage lead into the next. Never use two passages that say the same thing. Open with a passage that sets the scene or draws the viewer in, and finish on one that feels like an ending.
   Where the person making the film talks to the camera (introducing the trip, reacting to a place, summing up), those passages hold the film together: use them, above all to open and to close. The film's description above says what matters most: follow it.
 - reasons: for every passage in the script, its id and one sentence on why it is in the film at that point and how it leads on from the one before.
-- chapters: where each new part of the story begins (usually a new place): the id of its first passage and a title of at most 5 words."""
+- chapters: where each new part of the story begins (usually a new place): the id of its first passage and a title of at most 5 words.
+
+After the passages come the MOMENTS, if any: a few seconds where something happens (the first rip of the wrapping paper and the shriek that follows, candles blown out, a jump into the pool), logged frame by frame and already cut so the action and the reaction play whole, with their own sound where there is a reaction to hear. Each line gives: id | when filmed | length | strength | what happens, beat by beat.
+Moments are how the film shows instead of tells. Use the strongest where the story reaches that occasion: to open a chapter, to answer a passage that leads up to it, to end the film. They are short and do not count towards the minutes of passages. Put their ids in the script among the passages, in the order the film plays, and give each a reason. Never use two moments that show the same thing, and do not use a moment that only repeats what a passage next to it shows."""
 
 
 @dataclass
@@ -89,6 +92,8 @@ class Passage:
     rating: int
     text: str
     show: list[int] = field(default_factory=list)  # media ids whose pictures fit the words
+    kind: str = "talk"  # 'talk': things said | 'moment': something happening, cut around the action and the reaction
+    heard: bool = True  # a moment whose own sound carries it (a reaction you hear)
 
     @property
     def seconds(self) -> float:
@@ -113,6 +118,12 @@ def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[lis
         if (s["no_speech_prob"] or 0) > 0.6 or (s["avg_logprob"] or 0) < -1.0 or not (s["text"] or "").strip():
             continue  # probably not speech
         lines_of.setdefault(s["media_id"], []).append(s)
+    from . import sounds
+
+    heard_of: dict[int, list] = {}
+    for r in con.execute("SELECT media_id, t0, label FROM sounds ORDER BY media_id, t0"):
+        if r["label"] != sounds.SUDDEN:
+            heard_of.setdefault(r["media_id"], []).append(r)
     media = con.execute(
         f"""SELECT m.* FROM media m WHERE m.kind = 'video' AND m.missing = 0 AND m.error IS NULL AND m.duplicate_of IS NULL
             AND (m.choice IS NULL OR m.choice != 'exclude') ORDER BY m.captured_at, m.id""").fetchall()
@@ -145,6 +156,8 @@ def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[lis
             pictures = [p for p in (info or {}).get("parts", []) if p.get("activity")]
             if len(pictures) > 1:
                 block.append("  pictures: " + "; ".join(f"{_clock(p['t0'])} {p['activity']}" for p in pictures[:8]))
+        if heard_of.get(m["id"]):
+            block.append("  sounds: " + ", ".join(f"{_clock(r['t0'])} {r['label']}" for r in heard_of[m["id"]][:10]))
         bsize = sum(len(b) + 1 for b in block)
         for s in said:
             n_line += 1
@@ -343,9 +356,38 @@ def speech_minutes(settings: dict) -> float:
     return float(settings["target_minutes"]) * float(settings.get("story_share") or 0.6)
 
 
+def moment_passages(con: sqlite3.Connection, passages: list[Passage]) -> list[Passage]:
+    """The moments logged frame by frame, as candidates for the script (those a passage
+    already covers are left out: the passage plays them)."""
+    from . import moments
+
+    out: list[Passage] = []
+    cut = moments.shots_for(con)
+    if not cut:
+        return out
+    marks = ",".join("?" * len(cut))
+    info = {r["id"]: r for r in con.execute(f"SELECT id, captured_at, event_id FROM media WHERE id IN ({marks})", tuple(cut))}
+    n = 0
+    for mid, shots in sorted(cut.items(), key=lambda kv: info[kv[0]]["captured_at"] if kv[0] in info else ""):
+        for s in shots:
+            if s.strength < 3 or mid not in info:
+                continue
+            if any(p.media_id == mid and min(p.src_out, s.src_out) - max(p.src_in, s.src_in) > 0.5 * s.seconds for p in passages):
+                continue
+            n += 1
+            said = " ".join(r["text"].strip() for r in con.execute(
+                "SELECT text FROM speech WHERE media_id = ? AND t1 > ? AND t0 < ? ORDER BY t0", (mid, s.src_in, s.src_out))) if s.heard else ""
+            out.append(Passage(f"k{n}", mid, s.src_in, s.src_out, info[mid]["captured_at"], info[mid]["event_id"],
+                               s.label.split(" → ")[0][:60], s.label, s.strength, said, [], kind="moment", heard=s.heard))
+    return out
+
+
 def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callable[[float, str], None] | None = None,
-          note: Callable[[str], None] | None = None) -> dict:
-    """Both passes. Parts already read with the same content are not asked about again."""
+          note: Callable[[str], None] | None = None, look: Callable[[list[int]], None] | None = None,
+          enter: Callable[[str], None] | None = None) -> dict:
+    """Both passes. Parts already read with the same content are not asked about again.
+    Between them, `look` (if given) looks closely at the clips the passages want to show and
+    those where people can be heard reacting, so the script can also be built from moments."""
     ep = llm.endpoint(settings, "planner")
     think = settings.get("planner_think")
     parts, ref = material(con, CLOUD_PART_CHARS if ep.provider in llm.PROVIDERS else PART_CHARS)
@@ -378,15 +420,30 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
         if note:
             best = max(found, key=lambda p: p.rating, default=None)
             note(f"Part {i} of {len(parts)}: {len(found)} passages" + (f", best: “{best.topic}”" if best else ""))
-    if progress:
-        progress(1.0, "Writing the script")
     if not candidates:
         raise ValueError("The model found no passages worth using. Try a larger planning model.")
+    if look:
+        from . import moments
 
-    by_id = {p.id: p for p in candidates}
+        if enter:
+            enter("look")
+        look(moments.picks_for_story(con, candidates, int(settings.get("look_clips", 80))))
+        if enter:
+            enter("film")
+    if progress:
+        progress(1.0, "Writing the script")
+    found_moments = moment_passages(con, candidates)
+    if note and found_moments:
+        note(f"{len(found_moments)} moments logged frame by frame, offered to the script")
+
+    by_id = {p.id: p for p in candidates + found_moments}
     budget = speech_minutes(settings) * 60
     listing = "\n".join(scenes) + "\n\nPASSAGES\n" + "\n".join(
         f"{p.id} | {datetime.fromisoformat(p.when):%H:%M} | {p.seconds:.0f}s | rating {p.rating} | {p.topic} | {p.summary}" for p in candidates)
+    if found_moments:
+        listing += "\n\nMOMENTS\n" + "\n".join(
+            f"{p.id} | {datetime.fromisoformat(p.when):%H:%M} | {p.seconds:.0f}s | strength {p.rating} | {p.summary}"
+            + (f' (heard: "{p.text[:120]}")' if p.text else "") for p in found_moments)
     digest = hashlib.sha1((salt + FILM_VERSION + listing + f"{settings['target_minutes']}|{budget:.0f}").encode()).hexdigest()
     film = _stored(con, "film", digest)
     problem = ""
@@ -402,7 +459,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     # Models often write a script well short of the time. Show it its draft and ask it to build
     # the story out, so what fills the film is still its choice, with its reasons.
     draft = [by_id[i] for i in dict.fromkeys(str(x).strip() for x in film.get("script") or []) if i in by_id]
-    have = sum(p.seconds for p in draft)
+    have = sum(p.seconds for p in draft if p.kind == "talk")
     if draft and have < 0.8 * budget:
         more_digest = hashlib.sha1((digest + "|more").encode()).hexdigest()
         longer = _stored(con, "film:more", more_digest)
@@ -420,7 +477,8 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
             except Exception:
                 failed += 1
                 longer = None
-        if longer and sum(by_id[i].seconds for i in dict.fromkeys(str(x).strip() for x in longer.get("script") or []) if i in by_id) > have:
+        if longer and sum(by_id[i].seconds for i in dict.fromkeys(str(x).strip() for x in longer.get("script") or [])
+                          if i in by_id and by_id[i].kind == "talk") > have:
             film = longer
     chosen = settle([by_id[i] for i in dict.fromkeys(str(x).strip() for x in film.get("script") or []) if i in by_id], candidates, budget)
     chapters = [{"at": c["at"], "title": c["title"]} for c in film.get("chapters") or [] if c.get("at") in {p.id for p in chosen}]
@@ -433,7 +491,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     result = {"outline": film.get("outline") or "", "approach": film.get("approach") or "", "chapters": chapters,
               "passages": [asdict(p) for p in chosen], "reasons": {k: v for k, v in reasons.items() if k in chosen_ids},
               "scenes": scenes, "considered": [{"id": p.id, "topic": p.topic, "summary": p.summary, "rating": p.rating, "seconds": round(p.seconds, 1),
-                                                "when": p.when, "chosen": p.id in chosen_ids} for p in candidates],
+                                                "when": p.when, "chosen": p.id in chosen_ids, "kind": p.kind} for p in candidates + found_moments],
               "problem": problem, "failed": failed, "parts": len(parts), "candidates": len(candidates), "model": ep.model}
     con.execute("INSERT OR REPLACE INTO script_ai (key, digest, data) VALUES ('script', '', ?)", (json.dumps(result),))
     con.commit()
@@ -448,11 +506,15 @@ def settle(script: list[Passage], candidates: list[Passage], budget: float) -> l
     """Hold the script to its time. Models do not count well: past the budget, the weakest passages
     go; well short of it, the best unused passages are added where they happened."""
     script = list(script)
-    while sum(p.seconds for p in script) > budget * 1.15 and len(script) > 1:
-        script.remove(min(script, key=lambda p: (p.rating, -p.seconds)))
-    if sum(p.seconds for p in script) < budget * 0.85:
-        for p in sorted((c for c in candidates if c not in script), key=lambda c: (-c.rating, c.seconds)):
-            if p.rating < 3 or sum(q.seconds for q in script) + p.seconds > budget:
+
+    def spoken() -> float:  # moments are pictures, not speech: they do not count
+        return sum(p.seconds for p in script if p.kind == "talk")
+
+    while spoken() > budget * 1.15 and sum(p.kind == "talk" for p in script) > 1:
+        script.remove(min((p for p in script if p.kind == "talk"), key=lambda p: (p.rating, -p.seconds)))
+    if spoken() < budget * 0.85:
+        for p in sorted((c for c in candidates if c not in script and c.kind == "talk"), key=lambda c: (-c.rating, c.seconds)):
+            if p.rating < 3 or spoken() + p.seconds > budget:
                 continue
             at = next((k for k, q in enumerate(script) if q.when > p.when), len(script))
             script.insert(at, p)

@@ -105,8 +105,10 @@ def grids(frames: list[bytes], stamps: list[str]) -> list[bytes]:
     h, w = pairs[0][0].shape[:2]
     out = []
     for i in range(0, len(pairs), 4):
-        sheet = np.zeros((2 * h + 6, 2 * w + 6, 3), dtype=np.uint8)
-        for k, (img, stamp) in enumerate(pairs[i:i + 4]):
+        group = pairs[i:i + 4]
+        rows = (len(group) + 1) // 2  # no empty row of black for the model to wonder about
+        sheet = np.zeros((rows * h + 6 * (rows - 1), 2 * w + 6, 3), dtype=np.uint8)
+        for k, (img, stamp) in enumerate(group):
             if img.shape[:2] != (h, w):
                 img = cv2.resize(img, (w, h))
             img = img.copy()

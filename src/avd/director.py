@@ -38,11 +38,11 @@ YEAR_SCHEMA = llm.obj(
 )
 # An event's share of the film by the place the director gave it.
 HEADLINE, LEFT_OUT = 10.0, 0.0
-RULES_VERSION = "3"  # bump when the instructions below change, so stored answers are not reused
+RULES_VERSION = "4"  # bump when the instructions below change, so stored answers are not reused
 
 EVENT_SYSTEM = """You are helping a family choose the highlights for their film of the year.
 {brief}
-You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known), and candidate moments with ids like m3.
+You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known), the sounds heard other than speech (laughter, shrieks, cheering), and candidate moments with ids like m3. A candidate marked 'moment' was looked at frame by frame and is cut around something happening: the action, then the reaction to it.
 
 Reply with:
 - title: at most 6 words and specific to what happened ("Sixth birthday party at home", "Learning to ride without stabilisers"), never generic ("Family time"). Say "first" only if the words spoken or the descriptions say it was a first time.
@@ -54,7 +54,7 @@ Reply with:
   3 = an ordinary day with real character: something funny, sweet or new.
   2 = routine: a pleasant but unremarkable outing, meal or bit of play.
   1 = nothing worth showing: errands, objects, screens, accidental or empty recordings.
-- ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion. Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating."""
+- ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion (the first rip of the wrapping paper and the face that follows). Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating."""
 
 YEAR_SYSTEM = """You are planning a family's film of the year, about {minutes:.0f} minutes long.
 {brief}
@@ -118,6 +118,12 @@ def dossiers(con: sqlite3.Connection, root: Path, cands: list[edit.Candidate] | 
         if c.event_id is not None and not described.get(c.media_id, {}).get("junk"):
             by_event.setdefault(c.event_id, []).append(c)
 
+    from . import sounds as sounds_mod
+
+    heard: dict[int, list] = {}
+    for r in con.execute("SELECT media_id, t0, label FROM sounds ORDER BY media_id, t0"):
+        if r["label"] != sounds_mod.SUDDEN:
+            heard.setdefault(r["media_id"], []).append(r)
     out = []
     for e in con.execute("SELECT * FROM events ORDER BY t0"):
         group = by_event.get(e["id"], [])
@@ -142,12 +148,20 @@ def dossiers(con: sqlite3.Connection, root: Path, cands: list[edit.Candidate] | 
                 about = f"{info['summary']} (interest {info['interest']}/5)" if info else "not described yet"
                 if m["kind"] == "video":
                     lines.append(f"\nVIDEO at {when:%H:%M}, {m['duration']:.0f}s: {about}{who}")
+                    if heard.get(c.media_id):
+                        lines.append("  sounds: " + ", ".join(f"{_clock(r['t0'])} {r['label']}" for r in heard[c.media_id][:8]))
                 else:
                     lines.append(f"\nPHOTO at {when:%H:%M}: {about}{who}")
-            if c.role == "talk":
+            if c.moment and not c.moment.startswith("around "):
+                said = [s for s in speech.get(c.media_id, []) if s["t1"] > c.src_in and s["t0"] < c.src_out]
+                words = " ".join(s["text"].strip() for s in said)[:160]
+                lines.append(f"  {mid} moment {_clock(c.src_in)}-{_clock(c.src_out)}: {c.moment[:240]}" + (f' (heard: "{words}")' if words else ""))
+            elif c.role == "talk":
                 said = [s for s in speech.get(c.media_id, []) if s["t1"] > c.src_in and s["t0"] < c.src_out]
                 words = " ".join(f"{s['speaker']}: {s['text']}" if s["speaker"] else s["text"] for s in said)[:220]
                 lines.append(f"  {mid} speech {_clock(c.src_in)}-{_clock(c.src_out)}: \"{words}\"")
+            elif c.moment:
+                lines.append(f"  {mid} shot {_clock(c.src_in)}-{_clock(c.src_out)}, {c.moment}")
             elif c.role == "broll":
                 part = next((p for p in (info or {}).get("parts", []) if p["t0"] <= c.src_in < max(p["t1"], p["t0"] + 1)), None)
                 doing = f": {part['activity']}" if part and part.get("activity") and len((info or {}).get("parts", [])) > 1 else ""

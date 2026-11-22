@@ -139,6 +139,45 @@ function updatePill() {
   else pill.textContent = 'Analysis complete';
 }
 
+// Quit: save first if you like, decide about anything still running, then close the app.
+async function quitApp() {
+  let st = null;
+  try { st = await api('/api/state'); } catch { /* the app may already be gone */ }
+  if (st && st.project && st.project.unsaved) {
+    const answer = await ask(`“${st.project.name}” has changes that are not saved.`, ['Save and quit', 'Quit without saving', 'Cancel']);
+    if (!answer || answer === 'Cancel') return;
+    if (answer === 'Save and quit') {
+      try {
+        toast('Saving…');
+        const r = await api('/api/project/save', {});
+        toast(`Saved ${r.path}`);
+      } catch (err) {
+        if ((await ask(`It could not be saved: ${err.message}`, ['Quit anyway', 'Cancel'])) !== 'Quit anyway') return;
+      }
+    }
+  }
+  let stop = false;
+  let working = [];
+  try { working = (await api('/api/busy')).busy; } catch { /* nothing to ask about */ }
+  if (working.length) {
+    const what = working.join(' and ');
+    const answer = await ask(`${what[0].toUpperCase()}${what.slice(1)} ${working.length > 1 ? 'are' : 'is'} still running.`,
+      ['Let it finish, and quit', 'Stop it and quit', 'Cancel']);
+    if (!answer || answer === 'Cancel') return;
+    stop = answer === 'Stop it and quit';
+  } else if (!st || !st.project || !st.project.unsaved) {
+    if ((await ask('Close AI Video Director?', ['Quit', 'Cancel'])) !== 'Quit') return;
+  }
+  let left = [];
+  try { left = (await api('/api/quit', { stop })).left_running; } catch { /* already closed */ }
+  S.project = null;  // no more polling
+  document.body.replaceChildren(h('div', { class: 'closed' },
+    h('h2', {}, 'AI Video Director has closed'),
+    h('p', {}, left.length ? `${left.join(' and ')} carries on in the background; open the app again to see how it went.` : 'Everything is stopped.'),
+    h('p', { class: 'dim' }, 'You can close this tab. To start again, run run.bat (or ./run.sh).')));
+  window.close();  // works only where the browser allows it
+}
+
 async function poll() {
   if (!S.project) return;
   let p;
@@ -1301,7 +1340,7 @@ async function openFullScript() {
         h('table', { class: 'considered small' }, h('tr', {}, h('th', {}, ''), h('th', {}, 'Rating'), h('th', {}, 'Length'), h('th', {}, 'What it is')),
           ...sc.considered.map(c => h('tr', { class: c.chosen ? 'chosen' : '' },
             h('td', {}, c.chosen ? '✓' : ''), h('td', {}, '★'.repeat(c.rating)), h('td', {}, fmtSecs(c.seconds)),
-            h('td', {}, h('b', {}, c.topic), ` ${c.summary}`))))));
+            h('td', {}, c.kind === 'moment' ? h('span', { class: 'dim' }, 'Moment: ') : null, h('b', {}, c.topic), c.kind === 'moment' ? '' : ` ${c.summary}`))))));
     }
     plan.push(h('p', { class: 'dim small' }, `Planned by ${sc.model || 'the planning model'}.`));
   } else if (S.project.settings.story) {
@@ -1311,12 +1350,17 @@ async function openFullScript() {
   lines.push('THE SCRIPT', '');
   for (const s of d.shots) {
     if (s.chapter) { list.append(h('h3', { class: 'fs-chapter' }, s.chapter)); lines.push('', s.chapter.toUpperCase(), ''); }
-    const head = [ROLE[s.role] || s.role, s.passage ? s.passage.topic : null, fmtSecs(s.seconds)].filter(Boolean).join(' · ');
+    // A shot cut around a moment the vision model logged beat by beat, rather than around speech.
+    const logged = s.moment && !s.moment.startsWith('around ');
+    const label = logged ? (s.role === 'talk' ? 'Moment, with its own sound' : 'Moment') : (ROLE[s.role] || s.role);
+    const head = [label, s.passage && s.passage.kind !== 'moment' ? s.passage.topic : null, fmtSecs(s.seconds)].filter(Boolean).join(' · ');
     const body = h('div', { class: 'fs-body' }, h('div', { class: 'fs-head' }, head,
       s.manual ? h('span', { class: 'dim' }, ' · placed by you') : null,
       s.quiet ? h('span', { class: 'dim' }, ' · music only, as its own sound would cut someone off') : null));
     lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}`);
     if (s.passage && s.passage.why) { body.append(h('div', { class: 'fs-why' }, `Why here: ${s.passage.why}`)); lines.push(`        Why here: ${s.passage.why}`); }
+    if (logged) { body.append(h('div', { class: 'fs-moment' }, `What happens: ${s.moment}`)); lines.push(`        What happens: ${s.moment}`); }
+    else if (s.moment) { body.append(h('div', { class: 'fs-shows' }, `Cut ${s.moment}`)); lines.push(`        Cut ${s.moment}`); }
     if (s.role === 'talk' && s.said) { body.append(h('div', { class: 'fs-said' }, `“${s.said}”`)); lines.push(`        "${s.said}"`); }
     if (s.shows) { body.append(h('div', { class: 'fs-shows' }, `Seen: ${s.shows}`)); lines.push(`        Seen: ${s.shows}`); }
     if (s.role !== 'talk' && s.said && !s.quiet) { body.append(h('div', { class: 'fs-shows' }, `Heard under the music: “${s.said}”`)); }
@@ -1937,7 +1981,7 @@ function drawTimeline(page) {
   items.forEach((it, i) => {
     track.append(h('div', { class: `tl-clip ${it.role} ${it.manual ? 'locked' : ''} ${it.id === TL.sel ? 'sel' : ''}`, dataset: { i },
       style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
-      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}` },
+      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}${it.moment && !it.moment.startsWith('around ') ? ` · ${it.moment}` : ''}` },
       h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
       ...(it.covers || []).map(cv => h('b', { class: 'tl-cover', title: 'Cutaway: these pictures are shown while the words carry on',
         style: `left:${x(cv.at)}px;width:${Math.max(2, x(cv.src_out - cv.src_in))}px;background-image:url("/api/quickthumb/${cv.media_id}")` })),
@@ -2074,6 +2118,7 @@ $('#tabs').addEventListener('click', e => {
   if (b) show(b.dataset.view);
 });
 $('#pill').addEventListener('click', () => show('setup'));
+$('#quit').addEventListener('click', quitApp);
 
 (async function boot() {
   try {

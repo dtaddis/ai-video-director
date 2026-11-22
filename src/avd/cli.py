@@ -139,7 +139,7 @@ def analyze(
         con.execute("DELETE FROM failed")
         con.commit()
         con.close()
-    if stage != "all" and stage not in STAGES + ("describe",):
+    if stage != "all" and stage not in STAGES + ("describe", "sounds"):
         console.print(f"[red]Unknown stage '{stage}'. Choose from: {', '.join(STAGES)}, all[/red]")
         raise typer.Exit(1)
     _analyze(proj, STAGES if stage == "all" else (stage,), limit)
@@ -163,6 +163,9 @@ def _analyze(proj: Project, stages: Iterable[str], limit: Optional[int]) -> None
                 console.print(f"[red]{exc}[/red]")
                 raise typer.Exit(1)
             console.print(f"Described: {r['processed']} files" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
+        elif stage == "sounds":
+            r = pipeline.run_sounds(proj, con, _track, limit)
+            console.print(f"Sounds: {r['processed']} files, {r['sounds']} sounds heard" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
         elif stage == "events":
             console.print(f"Events: {pipeline.run_events(proj, con)}")
     con.close()
@@ -348,12 +351,16 @@ def export(project: ProjectOpt = None):
     console.print("In Resolve: File > Import > Timeline, and choose the .fcpxml file.")
 
 
-DIRECT_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.72),
-                 ("read", "Reading each event", 0.21), ("year", "Weighing up the year", 0.02), ("build", "Building the film", 0.02)]
-# A film told through what people say also has its script written, from every line spoken.
-STORY_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.55),
-                ("read", "Reading each event", 0.08), ("year", "Weighing up the year", 0.01),
-                ("script", "Writing the script", 0.31), ("build", "Building the film", 0.02)]
+DIRECT_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.55),
+                 ("sounds", "Listening for laughter and reactions", 0.04), ("look", "Looking closely at the moments", 0.17),
+                 ("read", "Reading each event", 0.17), ("year", "Weighing up the year", 0.02), ("build", "Building the film", 0.02)]
+# A film told through what people say also has its script written, from every line spoken. The
+# close look comes between reading what was said and writing the script: it looks at the clips
+# the passages want to show.
+STORY_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.45),
+                ("sounds", "Listening for laughter and reactions", 0.04), ("read", "Reading each event", 0.07),
+                ("year", "Weighing up the year", 0.01), ("script", "Reading what was said", 0.2),
+                ("look", "Looking closely at the moments", 0.12), ("film", "Writing the script", 0.06), ("build", "Building the film", 0.02)]
 
 
 @app.command()
@@ -363,7 +370,7 @@ def direct(project: ProjectOpt = None):
     import json
     import time
 
-    from . import director, edit, script, voices
+    from . import director, edit, moments, script, voices
 
     proj = _open(project)
     story = proj.settings.get("telling") == "story"
@@ -419,6 +426,22 @@ def direct(project: ProjectOpt = None):
         seen = pipeline.summary(con)["described"]
         note(f"{seen:,} clips and photos described" + (f" ({r['processed']:,} new this time)" if r["processed"] else " (all from earlier)")
              + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+        enter("sounds")
+        try:
+            r = pipeline.run_sounds(proj, con, tracker)
+            heard = con.execute("SELECT COUNT(*) FROM sounds WHERE label != 'sudden loud sound'").fetchone()[0]
+            note(f"{heard:,} laughs, shrieks, cheers and other sounds heard" + (f" ({r['processed']:,} clips listened to now)" if r["processed"] else "")
+                 + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+        except Exception as exc:  # the sound model could not be fetched or run: carry on without it
+            note(f"Could not listen for reactions ({type(exc).__name__}: {exc}); carrying on without")
+
+        def look(ids: list[int]) -> None:
+            moments.look_at(con, proj.root, proj.settings, ids, write, note)
+
+        if not story:
+            enter("look")
+            look(moments.picks_for_highlights(con, edit.candidates(con, proj.root), int(proj.settings.get("look_per_event", 5)),
+                                              int(proj.settings.get("look_clips", 80))))
         enter("read")
         d = director.direct(con, proj.root, proj.settings, write, note, enter)
         console.print(f"Director ({d['model']}): {d['events']} events weighed" + (f", [red]{d['failed']} failed[/red]" if d["failed"] else ""))
@@ -428,7 +451,7 @@ def direct(project: ProjectOpt = None):
         written = None
         if story:
             enter("script")
-            written = script.write(con, proj.settings, director._brief(proj.settings, con), write, note)
+            written = script.write(con, proj.settings, director._brief(proj.settings, con), write, note, look=look, enter=enter)
             if written["problem"]:
                 note(written["problem"])
             if written["outline"]:
@@ -512,4 +535,8 @@ def run_app(
     console.print(f"AI Video Director is running at [bold]{url}[/bold] (this computer only). Press Ctrl+C to stop.")
     if show:
         webbrowser.open(url)
-    uvicorn.run(create_app(Path.cwd(), proj), host="127.0.0.1", port=port, log_level="warning")
+    web = create_app(Path.cwd(), proj)
+    server = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=port, log_level="warning"))
+    web.state.shutdown = lambda: setattr(server, "should_exit", True)  # the Quit button
+    server.run()
+    console.print("AI Video Director has closed.")

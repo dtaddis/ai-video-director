@@ -156,6 +156,21 @@ CREATE TABLE IF NOT EXISTS script_ai (
     digest TEXT,                     -- fingerprint of what it was shown, to avoid asking twice
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sounds (
+    media_id INTEGER NOT NULL,       -- a sound other than speech, heard from t0 to t1 (laughter, a shriek, paper tearing)
+    t0 REAL NOT NULL,
+    t1 REAL NOT NULL,
+    label TEXT NOT NULL,             -- in plain words: 'laughter', 'screaming', 'sudden loud sound'...
+    score REAL                       -- how sure the sound tagger is, 0 to 1 (for a sudden sound: the jump in dB)
+);
+CREATE TABLE IF NOT EXISTS looks (
+    media_id INTEGER NOT NULL,       -- a close look at a few seconds of video, frame by frame, by the vision model
+    t0 REAL NOT NULL,
+    t1 REAL NOT NULL,
+    data TEXT NOT NULL,              -- JSON: framing, camera, and the beats: [{t, kind, what, who, strength}]
+    model TEXT,
+    PRIMARY KEY (media_id, t0)
+);
 CREATE TABLE IF NOT EXISTS face_labels (
     face_id INTEGER PRIMARY KEY,     -- who you said a face is when you split a group of faces
     label TEXT NOT NULL              -- a person's name, or '~N' for someone not yet named
@@ -164,6 +179,7 @@ CREATE INDEX IF NOT EXISTS idx_thumbs_media ON thumbs(media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
 CREATE INDEX IF NOT EXISTS idx_speech_media ON speech(media_id);
 CREATE INDEX IF NOT EXISTS idx_media_event ON media(event_id);
+CREATE INDEX IF NOT EXISTS idx_sounds_media ON sounds(media_id);
 """
 
 # Media that analysis should consider: present, readable, and not a duplicate.
@@ -185,6 +201,7 @@ MIGRATIONS = [
     ("people", "tier", "TEXT"),
     ("people", "hidden", "INTEGER DEFAULT 0"),
     ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
+    ("edit_items", "moment", "TEXT"),  # what happens in the shot, beat by beat, when it was cut around a moment
 ]
 
 
@@ -208,7 +225,7 @@ def connect(path: Path, init: bool = True) -> sqlite3.Connection:
 
 def reset_media(con: sqlite3.Connection, media_id: int) -> None:
     """Forget all analysis for a file (used when the file changed on disk)."""
-    for table in ("done", "failed", "visual", "thumbs", "faces", "speech", "described"):
+    for table in ("done", "failed", "visual", "thumbs", "faces", "speech", "described", "sounds", "looks"):
         con.execute(f"DELETE FROM {table} WHERE media_id = ?", (media_id,))
 
 
