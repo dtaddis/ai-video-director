@@ -201,7 +201,8 @@ MIGRATIONS = [
     ("people", "tier", "TEXT"),
     ("people", "hidden", "INTEGER DEFAULT 0"),
     ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
-    ("edit_items", "moment", "TEXT"),  # what happens in the shot, beat by beat, when it was cut around a moment
+    ("edit_items", "moment", "TEXT"),
+    ("visual", "detail", "TEXT"),  # 'quick' when only sampled at keyframes; a deep scan looks again  # what happens in the shot, beat by beat, when it was cut around a moment
 ]
 
 
@@ -253,6 +254,10 @@ def pending(con: sqlite3.Connection, stage: str, where: str = "1", readable: boo
 
 def mark_done(con: sqlite3.Connection, media_id: int, stage: str) -> None:
     con.execute("INSERT OR IGNORE INTO done (media_id, stage) VALUES (?, ?)", (media_id, stage))
+
+
+def is_done(con: sqlite3.Connection, media_id: int, stage: str) -> bool:
+    return con.execute("SELECT 1 FROM done WHERE media_id = ? AND stage = ?", (media_id, stage)).fetchone() is not None
 
 
 def mark_failed(con: sqlite3.Connection, media_id: int, stage: str, error: str) -> None:

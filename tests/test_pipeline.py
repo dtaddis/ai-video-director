@@ -110,3 +110,39 @@ def test_face_clustering_and_names(tmp_path):
     assert people.rebuild(con, tmp_path, 0.42) == 3  # names survive a re-run
     named = con.execute("SELECT id FROM people WHERE name = 'Robin'").fetchone()[0]
     assert {r[0] for r in con.execute("SELECT id FROM faces WHERE person_id = ?", (named,))} == before
+
+
+def big_video(path, seconds=12, fps=30, shaky_from=6.0):
+    """A full-HD video with a keyframe every second: steady, then shaking."""
+    import av
+    rng = np.random.default_rng(0)
+    base = (rng.random((1200, 2100, 3)) * 255).astype(np.uint8)
+    with av.open(str(path), "w") as c:
+        s = c.add_stream("libx264", rate=fps, options={"g": str(fps), "preset": "ultrafast"})
+        s.width, s.height, s.pix_fmt = 1920, 1080, "yuv420p"
+        for i in range(int(seconds * fps)):
+            t = i / fps
+            dx, dy = (int(rng.integers(0, 60)), int(rng.integers(0, 60))) if t >= shaky_from else (int(t * 4), 20)
+            frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(base[dy:dy + 1080, dx:dx + 1920]), format="rgb24")
+            for packet in s.encode(frame):
+                c.mux(packet)
+        for packet in s.encode():
+            c.mux(packet)
+    return path
+
+
+def test_a_quick_scan_samples_big_video_at_keyframes(tmp_path):
+    from avd import edit, visual
+    path = big_video(tmp_path / "big.mp4")
+    res = visual.analyze_video(str(path), 1, str(tmp_path), 6.0, 2.0, faces=False, quick=True)
+    assert res["detail"] == "quick"
+    times = [round(t["t"]) for t in res["thumbs"]]
+    assert times == [0, 2, 4, 6, 8, 10]  # a preview every two seconds, from the keyframes
+    sig = np.load(tmp_path / res["signals"])
+    assert float(sig["rate"]) == 30 and len(sig["jitter"]) == len(sig["t"])
+    steady, shaky = sig["jitter"][sig["t"] < 6].mean(), sig["jitter"][sig["t"] >= 6].mean()
+    assert shaky > 5 * max(steady, 1e-3)  # the shake is seen in the frames right after each keyframe
+    windows = edit.broll_windows(sig, 12.0, [], [])
+    assert windows and all(w["t1"] <= 7.0 for w in windows)  # only the steady part is offered
+    full = visual.analyze_video(str(path), 2, str(tmp_path), 6.0, 2.0, faces=False)
+    assert "detail" not in full and len(full["thumbs"]) >= 5  # the full look is unchanged

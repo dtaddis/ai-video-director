@@ -26,9 +26,13 @@ across versions.
   has played and the laughter has died down, never in the middle of someone's sentence. A reaction you can hear plays
   with its own sound. Shots are chosen for what happens in them; steadiness only rules out footage too shaky to watch.
   For a highlights film the close look covers the most promising clips of each event; for a story film, the clips
-  the script wants to show and those where people can be heard reacting. Tick *Deep scan* in the Project tab to
-  look closely at every video instead: hours on a big library (3 to 5 for a year of family video), but no moment
-  is missed. Everything here stays on your computer.
+  the script wants to show and those where people can be heard reacting. Everything here stays on your computer.
+- **Quick scan and Deep scan** – by default a quick scan makes a rough cut in about half an hour: big videos are
+  sampled at their keyframes every two seconds (on the graphics card's video decoder), speech and pictures are
+  analysed at the same time, sounds are tagged while the speech is in memory, and only the most promising clip of
+  each event is watched, the most promising events read, and the best moments looked at closely. Tick *Deep scan*
+  in the Project tab for the finished film: every frame, every clip watched, every event read, every video looked
+  at closely. It takes hours on a big library and builds on what the quick scan found.
 - **Directing** – a planning model reads those notes with the transcripts, your description of your family, the mood
   you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
 - **Story films** – for a tour, a documentary or a vlog, choose *A story told through what is said*. The planning

@@ -89,7 +89,7 @@ def motion_spikes(sig) -> list[tuple[float, float]]:
     t = np.asarray(sig["t"])
     if len(t) < 12:
         return []
-    rate = 1.0 / max(1e-3, float(np.median(np.diff(t))))
+    rate = float(sig["rate"]) if "rate" in sig else 1.0 / max(1e-3, float(np.median(np.diff(t))))
     shift = np.asarray(sig["shift"])
     speed = np.hypot(shift[:, 0], shift[:, 1]) * rate
     diff = np.asarray(sig["diff"])
@@ -285,7 +285,9 @@ def look_at(con: sqlite3.Connection, root: Path, settings: dict, media_ids: list
 
     from . import db, understand
 
-    done = {r[0] for r in con.execute("SELECT media_id FROM done WHERE stage = ?", (LOOK_STAGE,))}
+    deep = bool(settings.get("deep_scan"))
+    stage = LOOK_STAGE if deep else LOOK_STAGE + "q"  # a quick look covers one instant; a deep scan looks again
+    done = {r[0] for r in con.execute("SELECT media_id FROM done WHERE stage IN (?, ?)", (LOOK_STAGE, stage))}
     wanted = [m for m in dict.fromkeys(media_ids) if m not in done]
     if not wanted:
         return {"clips": 0, "looks": 0, "failed": 0}
@@ -304,7 +306,8 @@ def look_at(con: sqlite3.Connection, root: Path, settings: dict, media_ids: list
         found = instants(m, root, sounds.for_media(con, mid), info.get("parts", []), m["signals"])
         if not found:
             found = [Instant((m["duration"] or 0) / 2, 0.1, ["the middle"])]
-        for a, b in windows(found, m["duration"] or 0.0, looks_per_clip(m["duration"] or 0.0)):
+        cap = looks_per_clip(m["duration"] or 0.0) if deep else 1  # quick: the strongest instant only
+        for a, b in windows(found, m["duration"] or 0.0, cap):
             jobs.append(job(con, m, a, b, (info.get("summary") or "")[:400]))
     if not jobs:
         return {"clips": 0, "looks": 0, "failed": 0}
@@ -324,7 +327,7 @@ def look_at(con: sqlite3.Connection, root: Path, settings: dict, media_ids: list
             left = per_clip[res["media_id"]]
             left.pop(0)
             if not left:
-                db.mark_done(con, res["media_id"], LOOK_STAGE)
+                db.mark_done(con, res["media_id"], stage)
                 finished += 1
             con.commit()
             if progress:
@@ -460,7 +463,7 @@ SECONDS_PER_CLIP = 20  # a close look at one whole clip, on a typical GPU
 def caps(settings: dict) -> tuple[int, int]:
     """How many clips get a close look: (in each event, in all). A deep scan looks at every
     clip worth showing; otherwise the most promising few of each event."""
-    per, most = (10_000, 10_000) if settings.get("deep_scan") else (5, 80)
+    per, most = (10_000, 10_000) if settings.get("deep_scan") else (1, 30)  # quick: the best clip of the best days
     return int(settings.get("look_per_event") or per), int(settings.get("look_clips") or most)
 
 

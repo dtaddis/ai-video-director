@@ -197,6 +197,12 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     con.executemany("DELETE FROM events_ai WHERE event_id = ?", [(e,) for e in known if e not in live])
     salt = RULES_VERSION + ep.model + brief  # anything that would change an answer makes events be read again
     fresh = [d for d in todo if known.get(d.event_id) != d.digest(salt)]
+    if not settings.get("deep_scan"):
+        # A quick scan reads the most promising events only; the rest still take part, weighed by
+        # their own material. A deep scan reads every one.
+        ranked = sorted(todo, key=lambda d: -sum(sorted((c.score for c in d.moments.values()), reverse=True)[:12]))
+        keep = {d.event_id for d in ranked[:int(settings.get("quick_events", 60))]}
+        fresh = [d for d in fresh if d.event_id in keep]
     failed = 0
 
     def read(d: Dossier):

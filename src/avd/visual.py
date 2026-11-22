@@ -63,11 +63,21 @@ def _save_thumb(img: np.ndarray, root: Path, media_id: int, t: float) -> str:
     return rel.as_posix()
 
 
-def analyze_video(path: str, media_id: int, root: str, analysis_fps: float, thumb_interval: float, faces: bool = True) -> dict:
+QUICK_PIXELS = 1600 * 900  # a quick scan jumps between keyframes only in video this big; smaller video decodes fast anyway
+
+
+def analyze_video(path: str, media_id: int, root: str, analysis_fps: float, thumb_interval: float, faces: bool = True,
+                  quick: bool = False, gpu: bool = False, keep_thumbs: bool = True) -> dict:
     import av
     import cv2
 
     root_p = Path(root)
+    if quick:
+        with av.open(path) as c:
+            v = c.streams.video[0]
+            big = (v.codec_context.width or 0) * (v.codec_context.height or 0) >= QUICK_PIXELS
+        if big:
+            return quick_video(path, media_id, root, thumb_interval, faces, gpu)
     t_list, sharp, bright, sx, sy, resp, diff = [], [], [], [], [], [], []
     cuts, thumbs, face_rows = [], [], []
     prev_small = prev_hist = window = None
@@ -90,7 +100,8 @@ def analyze_video(path: str, media_id: int, root: str, analysis_fps: float, thum
             img = oriented_bgr(frame, LONG_SIDE)
             if t >= next_thumb:
                 next_thumb = t + thumb_step
-                thumbs.append({"t": t, "path": _save_thumb(img, root_p, media_id, t)})
+                if keep_thumbs:
+                    thumbs.append({"t": t, "path": _save_thumb(img, root_p, media_id, t)})
                 if faces:
                     face_rows.extend({**f, "t": t} for f in detect_faces(img))
             if t < next_sample:
@@ -170,11 +181,106 @@ def analyze_photo(path: str, media_id: int, root: str, faces: bool = True) -> di
     }
 
 
+def quick_video(path: str, media_id: int, root: str, interval: float, faces: bool = True, gpu: bool = False) -> dict:
+    """A quick look at a big video: jump to the keyframe nearest every `interval` seconds and
+    decode just three frames there, instead of decoding every frame of the file. Reads a
+    small part of the file, so it is many times faster from a hard drive. The three frames
+    give the preview, the faces, sharpness and light, and the camera's movement and shake
+    at that instant (from how the picture shifts frame to frame)."""
+    import av
+    import cv2
+
+    root_p = Path(root)
+    t_list, sharp, bright, shift, jit, resp, diff = [], [], [], [], [], [], []
+    thumbs, face_rows = [], []
+    window = None
+    kw = {}
+    if gpu:  # the graphics card's video decoder: a separate part of the chip from the AI models
+        from av.codec.hwaccel import HWAccel
+
+        kw["hwaccel"] = HWAccel(device_type="cuda", allow_software_fallback=True)
+    with av.open(path, **kw) as c:
+        v = c.streams.video[0]
+        v.thread_type = "SLICE"  # frame threading would decode several frames ahead after every jump
+        duration = c.duration / 1e6 if c.duration else 0.0
+        fps = float(v.average_rate) if v.average_rate else 30.0
+        tb = v.time_base
+        start = float(v.start_time * tb) if v.start_time is not None else 0.0
+        step = max(interval, duration / 300)
+        last = None
+        for target in np.arange(min(0.5, duration / 2), max(duration, 0.01), step):
+            try:
+                c.seek(int((target + start) / tb), stream=v, backward=True)
+            except av.error.FFmpegError:
+                continue
+            got = []
+            for frame in c.decode(v):
+                if frame.time is not None:
+                    got.append(frame)
+                if len(got) == 3:
+                    break
+            if not got:
+                continue
+            t = got[0].time - start
+            if last is not None and t <= last + 0.25:
+                continue  # keyframes further apart than the step: this one was seen already
+            last = t
+            imgs = [oriented_bgr(f, LONG_SIDE) for f in got]
+            thumbs.append({"t": t, "path": _save_thumb(imgs[0], root_p, media_id, t)})
+            if faces:
+                face_rows.extend({**f, "t": t} for f in detect_faces(imgs[0]))
+            grays = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in imgs]
+            smalls = [cv2.resize(g, (160, max(16, round(160 * g.shape[0] / g.shape[1]))), interpolation=cv2.INTER_AREA).astype(np.float32)
+                      for g in grays]
+            moves, r = [], 1.0
+            for a, b in zip(smalls, smalls[1:]):
+                if window is None:
+                    window = cv2.createHanningWindow((a.shape[1], a.shape[0]), cv2.CV_32F)
+                (dx, dy), rr = cv2.phaseCorrelate(a, b, window)
+                moves.append((dx / 160, dy / 160))
+                r = min(r, rr)
+            moves = moves or [(0.0, 0.0)]
+            t_list.append(t)
+            sharp.append(_sharpness(grays[0]))
+            bright.append(float(grays[0].mean()))
+            shift.append(moves[0])
+            jit.append(float(np.hypot(moves[-1][0] - moves[0][0], moves[-1][1] - moves[0][1])) * fps * JITTER_SCALE if len(moves) > 1 else 0.0)
+            resp.append(r if len(smalls) > 1 else 0.0)
+            diff.append(float(np.abs(smalls[1] - smalls[0]).mean()) if len(smalls) > 1 else 0.0)
+
+    signals_rel = (Path("cache") / "signals" / f"{media_id}.npz").as_posix()
+    (root_p / signals_rel).parent.mkdir(parents=True, exist_ok=True)
+    shift_a = np.array(shift, dtype=np.float64).reshape(-1, 2)
+    jit_a, resp_a = np.array(jit), np.array(resp)
+    # `rate` says what `shift` was measured over (one frame), and `jitter` is given directly,
+    # because samples here are seconds apart rather than a fraction of a second.
+    np.savez_compressed(root_p / signals_rel, t=np.array(t_list), sharpness=np.array(sharp), brightness=np.array(bright),
+                        shift=shift_a, response=resp_a, diff=np.array(diff), rate=np.array(fps), jitter=jit_a)
+    steady = resp_a > 0.05
+    speed = np.hypot(shift_a[steady, 0], shift_a[steady, 1]) * fps if steady.any() else np.zeros(1)
+    return {
+        "media_id": media_id,
+        "sharpness": float(np.median(sharp)) if sharp else None,
+        "brightness": float(np.mean(bright)) if bright else None,
+        "motion": float(np.median(speed)),
+        "shake": float(np.median(jit_a[steady])) if steady.any() else 0.0,
+        "cuts": [],  # edits inside a recording cannot be told from samples seconds apart
+        "signals": signals_rel,
+        "thumbs": thumbs,
+        "faces": face_rows,
+        "detail": "quick",
+    }
+
+
+JITTER_SCALE = 1.57  # makes the quick shake figure match the full one (measured on 40 real videos; they agree at r = 0.86)
+
+
 def analyze(job: dict) -> dict:
     """Process-pool entry point. Never raises; errors come back in the result."""
     try:
         if job["kind"] == "video":
-            return analyze_video(job["path"], job["id"], job["root"], job["analysis_fps"], job["thumb_interval"], job.get("faces", True))
+            return analyze_video(job["path"], job["id"], job["root"], job["analysis_fps"], job["thumb_interval"], job.get("faces", True),
+                                 job.get("quick", False), job.get("gpu", False), job.get("thumbs", True))
         return analyze_photo(job["path"], job["id"], job["root"], job.get("faces", True))
     except Exception as exc:
         return {"media_id": job["id"], "error": f"{type(exc).__name__}: {exc}"[:300]}

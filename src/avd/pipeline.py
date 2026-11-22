@@ -3,30 +3,57 @@ files are recorded, so stopping and re-running picks up where it left off."""
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import Callable
 
 from . import db, events, people, visual
+from . import sounds as sounds_mod
 from .ingest import Track, _plain
 from .project import Project
 
 
+def quick(settings: dict) -> bool:
+    """A quick scan unless a deep one was asked for: a rough cut in about half an hour."""
+    return not settings.get("deep_scan")
+
+
 def run_visual(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None, faces: bool = True) -> dict:
-    todo = db.pending(con, "visual", readable=True)[:limit]
+    fast = quick(proj.settings)
+    todo = db.pending(con, "visual", readable=True)
+    redo: set[int] = set()
+    if not fast:  # a deep scan looks again, frame by frame, at what a quick one only sampled
+        seen = {r["id"] for r in todo}
+        todo += [r for r in con.execute(
+            "SELECT m.* FROM media m JOIN visual v ON v.media_id = m.id WHERE v.detail = 'quick' AND m.missing = 0 AND m.error IS NULL")
+            if r["id"] not in seen]
+        redo = {r["id"] for r in todo} - seen
+    todo = todo[:limit]
     if not todo:
         return {"processed": 0, "failed": 0}
     if faces:
         from .models import ensure_models
 
         ensure_models()  # download once here rather than racing in every worker
+    gpu = False
+    if fast:
+        from .speech import cuda_available
+
+        gpu = cuda_available()
     jobs = [
-        {"id": r["id"], "kind": r["kind"], "path": r["path"], "root": str(proj.root), "faces": faces,
-         "analysis_fps": proj.settings["analysis_fps"], "thumb_interval": proj.settings["thumb_interval"]}
+        # Looking again keeps the previews and the faces found already (they are sampled the same
+        # way either way), so the people you named stay as they are.
+        {"id": r["id"], "kind": r["kind"], "path": r["path"], "root": str(proj.root), "faces": faces and r["id"] not in redo,
+         "thumbs": r["id"] not in redo,
+         "analysis_fps": proj.settings["analysis_fps"], "thumb_interval": proj.settings["thumb_interval"], "quick": fast, "gpu": gpu}
         for r in todo
     ]
     failed = 0
-    with ProcessPoolExecutor(max_workers=max(1, int(proj.settings["workers"]))) as pool:
+    workers = int(proj.settings["workers"])
+    if fast:  # mostly waiting on the drive and the video decoder, so more at once helps
+        workers = max(workers, min(12, (os.cpu_count() or 4) // 2))
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = [pool.submit(visual.analyze, job) for job in jobs]
         for n, future in enumerate(track(as_completed(futures), len(futures), "Analysing pictures"), start=1):
             res = future.result()
@@ -35,21 +62,23 @@ def run_visual(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
                 failed += 1
                 db.mark_failed(con, mid, "visual", res["error"])
             else:
-                _store_visual(con, res)
+                _store_visual(con, res, signals_only=mid in redo)
                 db.mark_done(con, mid, "visual")
             con.commit()  # per file, so the app can save your choices while this runs
     con.commit()
     return {"processed": len(jobs) - failed, "failed": failed}
 
 
-def _store_visual(con: sqlite3.Connection, res: dict) -> None:
+def _store_visual(con: sqlite3.Connection, res: dict, signals_only: bool = False) -> None:
     mid = res["media_id"]
-    for table in ("visual", "thumbs", "faces"):
+    for table in ("visual",) if signals_only else ("visual", "thumbs", "faces"):
         con.execute(f"DELETE FROM {table} WHERE media_id = ?", (mid,))
     con.execute(
-        "INSERT INTO visual (media_id, sharpness, brightness, motion, shake, cuts, signals) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (mid, res["sharpness"], res["brightness"], res["motion"], res["shake"], json.dumps(res["cuts"]), res["signals"]),
+        "INSERT INTO visual (media_id, sharpness, brightness, motion, shake, cuts, signals, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (mid, res["sharpness"], res["brightness"], res["motion"], res["shake"], json.dumps(res["cuts"]), res["signals"], res.get("detail", "full")),
     )
+    if signals_only:
+        return
     con.executemany("INSERT INTO thumbs (media_id, t, path) VALUES (?, ?, ?)", [(mid, t["t"], t["path"]) for t in res["thumbs"]])
     con.executemany(
         "INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, embedding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -65,17 +94,31 @@ def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
         return {"processed": 0, "failed": 0, "segments": 0}
     from . import speech, voices
 
+    from concurrent.futures import ThreadPoolExecutor
+
     model, description = speech.load_model(proj.settings["whisper_model"])
     say(f"Speech model: {description}")
+    # While the sound is in memory, listen for laughter and other reactions too, on the
+    # processor while the graphics card transcribes: one read of each file instead of two.
+    tagger = None
+    try:
+        tagger = sounds_mod.tagger()
+    except Exception as exc:  # noqa: BLE001  (the sound pass can still run on its own later)
+        say(f"Sound tagger unavailable: {exc}")
+    listening = ThreadPoolExecutor(1)
+    heard_jobs: list = []
     failed = segments = 0
     for n, r in enumerate(track(todo, len(todo), "Transcribing speech"), start=1):
         try:
             audio = speech.decode_audio(r["path"])
+            if tagger is not None and not db.is_done(con, r["id"], "sounds"):
+                heard_jobs.append((r["id"], listening.submit(lambda a=audio: sounds_mod.tag(tagger, a) + sounds_mod.sudden(a))))
             found = speech.transcribe(model, r["path"], proj.settings["language"], audio=audio)
         except Exception as exc:
             failed += 1
             db.mark_failed(con, r["id"], "speech", f"{type(exc).__name__}: {exc}")
             continue
+        heard_jobs = _store_heard(con, heard_jobs, wait=False)
         # While the sound is in memory, take each stretch's voice-print (used to tell who is talking).
         for s in found:
             s["voice"] = None
@@ -94,8 +137,28 @@ def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
         db.mark_done(con, r["id"], "speech")
         segments += len(found)
         con.commit()
+    _store_heard(con, heard_jobs, wait=True)
+    listening.shutdown()
     con.commit()
     return {"processed": len(todo) - failed, "failed": failed, "segments": segments}
+
+
+def _store_heard(con: sqlite3.Connection, jobs: list, wait: bool) -> list:
+    """Save the sounds heard in files whose listening has finished; return those still going."""
+    left = []
+    for mid, fut in jobs:
+        if not wait and not fut.done():
+            left.append((mid, fut))
+            continue
+        try:
+            heard = fut.result()
+        except Exception:  # noqa: BLE001  (left for the sound pass to try again)
+            continue
+        con.execute("DELETE FROM sounds WHERE media_id = ?", (mid,))
+        con.executemany("INSERT INTO sounds (media_id, t0, t1, label, score) VALUES (?, ?, ?, ?, ?)", [(mid, *h) for h in heard])
+        db.mark_done(con, mid, "sounds")
+    con.commit()
+    return left
 
 
 def run_sounds(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None) -> dict:
@@ -124,14 +187,36 @@ def run_sounds(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
     return {"processed": len(todo) - failed, "failed": failed, "sounds": found}
 
 
+def quick_picks(con: sqlite3.Connection, root, per_event: int = 1, most: int = 300) -> set[int]:
+    """For a quick scan, the clips and photos worth having the vision model watch: the most
+    promising of each event (by sharpness, steadiness, who is in them, what is said and heard),
+    and anything you marked Must use."""
+    from . import edit
+
+    best: dict[int, tuple[float, int | None]] = {}
+    for c in edit.candidates(con, root):
+        if c.score > best.get(c.media_id, (-1.0, None))[0]:
+            best[c.media_id] = (c.score, c.event_id)
+    by_event: dict[int | None, list[tuple[float, int]]] = {}
+    for mid, (score, event) in best.items():
+        by_event.setdefault(event, []).append((score, mid))
+    chosen = [top for group in by_event.values() for top in sorted(group, reverse=True)[:per_event]]
+    picked = {mid for _, mid in sorted(chosen, reverse=True)[:most]}
+    picked |= {r[0] for r in con.execute(f"SELECT id FROM media WHERE choice = 'must' AND {db.ACTIVE}")}
+    return picked
+
+
 def run_describe(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None,
-                 say: Callable[[str], None] = lambda s: None) -> dict:
-    """Have the vision model describe every clip and photo not yet described. Videos go first."""
+                 say: Callable[[str], None] = lambda s: None, only: set[int] | None = None) -> dict:
+    """Have the vision model describe every clip and photo not yet described (or only those
+    given). Videos go first."""
     from concurrent.futures import ThreadPoolExecutor
 
     from . import llm, understand
 
     todo = db.pending(con, "describe", "id IN (SELECT media_id FROM thumbs)")
+    if only is not None:
+        todo = [r for r in todo if r["id"] in only]
     todo.sort(key=lambda r: r["kind"] != "video")
     todo = todo[:limit]
     if not todo:
@@ -203,4 +288,5 @@ def summary(con: sqlite3.Connection) -> dict:
         "people": one("SELECT COUNT(*) FROM people"),
         "events": one("SELECT COUNT(*) FROM events"),
         "looked": con.execute("SELECT COUNT(*) FROM done WHERE stage = ?", (LOOK_STAGE,)).fetchone()[0],
+        "quick_seconds": one("SELECT COALESCE(SUM(m.duration), 0) FROM media m JOIN visual v ON v.media_id = m.id WHERE v.detail = 'quick'") or 0,
     }

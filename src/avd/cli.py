@@ -145,7 +145,51 @@ def analyze(
     _analyze(proj, STAGES if stage == "all" else (stage,), limit)
 
 
+def _visual_and_speech(proj: Project, limit: Optional[int]) -> None:
+    """Pictures on the processor and speech on the graphics card, at the same time."""
+    import threading
+
+    columns = (TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), TimeRemainingColumn())
+    result: dict = {}
+    with Progress(*columns, console=console) as progress:
+        def track(items, total, description):
+            if not total:
+                yield from items
+                return
+            task = progress.add_task(description, total=total)
+            for item in items:
+                yield item
+                progress.advance(task)
+
+        def speech_side():
+            con2 = db.connect(proj.db_path)
+            try:
+                result["speech"] = pipeline.run_speech(proj, con2, track, limit, console.print)
+            except Exception as exc:  # noqa: BLE001  (reported below, after the pictures finish)
+                result["error"] = exc
+            finally:
+                con2.close()
+
+        side = threading.Thread(target=speech_side, daemon=True)
+        side.start()
+        con = db.connect(proj.db_path)
+        try:
+            r = pipeline.run_visual(proj, con, track, limit)
+        finally:
+            con.close()
+        side.join()
+    console.print(f"Visual analysis: {r['processed']} files" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
+    if "error" in result:
+        raise result["error"]
+    s = result["speech"]
+    console.print(f"Speech: {s['processed']} files, {s['segments']} spoken segments" + (f", [red]{s['failed']} failed[/red]" if s["failed"] else ""))
+
+
 def _analyze(proj: Project, stages: Iterable[str], limit: Optional[int]) -> None:
+    stages = list(stages)
+    if "visual" in stages and "speech" in stages:
+        _visual_and_speech(proj, limit)
+        stages = [s for s in stages if s not in ("visual", "speech")]
     con = db.connect(proj.db_path)
     for stage in stages:
         if stage == "visual":
@@ -422,7 +466,10 @@ def direct(project: ProjectOpt = None):
         found = voices.rebuild(con)
         note(f"{found} voices told apart" + (f" ({made:,} new voice-prints)" if made else ""))
         enter("watch")
-        r = pipeline.run_describe(proj, con, tracker, say=console.print)
+        only = None
+        if pipeline.quick(proj.settings):  # the most promising of each event; a deep scan watches everything
+            only = pipeline.quick_picks(con, proj.root, int(proj.settings.get("quick_per_event", 1)), int(proj.settings.get("quick_describe", 300)))
+        r = pipeline.run_describe(proj, con, tracker, say=console.print, only=only)
         seen = pipeline.summary(con)["described"]
         note(f"{seen:,} clips and photos described" + (f" ({r['processed']:,} new this time)" if r["processed"] else " (all from earlier)")
              + (f"; {r['failed']} could not be read" if r["failed"] else ""))

@@ -1207,22 +1207,25 @@ async function renderFilm() {
   pollSmart();
 }
 
-// Deep scan: a close look, frame by frame, at every clip worth showing instead of the most
-// promising few of each event. Hours on a big library, but the film catches more of what matters.
+// Quick or deep. A quick scan makes a rough cut in about half an hour: it samples big videos at
+// their keyframes, has the vision model watch the most promising clip of each event, and the planner
+// read the most promising events. A deep scan does all of it, frame by frame: hours on a big library,
+// but the film catches more of what matters. What is done is remembered either way.
 function deepScan(set, save) {
   const s = S.project.summary || {};
   const left = Math.max(0, (s.videos || 0) - (s.looked || 0));
-  const hours = left * 20 / 3600;
-  const time = !left ? 'Every clip has had its close look already.'
-    : hours < 1 ? `About ${Math.max(5, Math.round(hours * 60 / 5) * 5)} minutes for ${num(left)} videos on a typical GPU.`
-    : `Roughly ${Math.max(1, Math.floor(hours * 0.7))} to ${Math.ceil(hours)} hours for ${num(left)} videos on a typical GPU; it can run overnight, and what is looked at is remembered.`;
+  const secs = left * 20 + (s.quick_seconds || 0) * 0.11 + (s.describe_pending || 0) * 1.5;
+  const hours = secs / 3600;
+  const time = secs < 60 ? 'Everything has had its close look already.'
+    : hours < 1 ? `About ${Math.max(5, Math.round(hours * 60 / 5) * 5)} minutes more on a typical GPU.`
+    : `Roughly ${Math.max(1, Math.floor(hours * 0.7))} to ${Math.ceil(hours)} hours more on a typical GPU; it can run overnight.`;
   return h('div', { class: 'field' },
     h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.deep_scan, onchange: e => save({ deep_scan: e.target.checked }).then(() => show('setup')) }),
-      ' Deep scan: look closely at every video'),
+      ' Deep scan: look at everything, frame by frame'),
     h('p', { class: 'dim small', style: 'margin:4px 0 0 24px' },
-      'Direct always looks frame by frame at the moments it hears or sees (the first rip of the paper, the laugh that follows), but only in the most promising clips of each day. ',
-      'A deep scan does this for every video, so no moment is missed. ',
-      set.deep_scan ? time : ''));
+      set.deep_scan
+        ? ['Every video is analysed frame by frame, every clip and photo is watched, every event is read, and each video gets a close look at the moments heard or seen in it (the first rip of the paper, the laugh that follows). ', time, ' What is done is remembered, so it can stop and carry on.']
+        : 'Off: a quick scan makes a rough cut in about half an hour. It samples videos every two seconds, has the vision model watch the most promising clip of each event, and looks closely only at the best moments. Tick this for the finished film; it builds on what the quick scan found.'));
 }
 
 // Who plans the film: a model on this computer (the default, nothing leaves it), or Claude or an

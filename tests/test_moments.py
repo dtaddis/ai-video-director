@@ -205,7 +205,7 @@ def test_a_short_last_picture_has_no_empty_row():
 
 
 def test_a_deep_scan_looks_at_every_clip():
-    assert moments.caps({}) == (5, 80)
+    assert moments.caps({}) == (1, 30)  # quick: the best clip of the best days
     per, most = moments.caps({"deep_scan": True})
     assert per >= 1000 and most >= 1000
     assert moments.caps({"deep_scan": True, "look_clips": 300}) == (per, 300)  # a set number still wins

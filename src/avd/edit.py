@@ -89,11 +89,15 @@ def broll_windows(sig, duration: float, cuts: list[float], speech: list[tuple[fl
     t = sig["t"]
     if len(t) < 4 or duration < 2.0:
         return []
-    rate = 1.0 / max(1e-3, float(np.median(np.diff(t))))
+    sparse = "jitter" in sig  # a quick scan: samples seconds apart, each measured over one frame
+    rate = float(sig["rate"]) if sparse else 1.0 / max(1e-3, float(np.median(np.diff(t))))
     shift = sig["shift"]
     speed = np.hypot(shift[:, 0], shift[:, 1]) * rate  # frame-widths per second
-    jitter = np.zeros(len(t))
-    jitter[1:] = np.hypot(*np.diff(shift, axis=0).T) * rate
+    if sparse:
+        jitter = np.asarray(sig["jitter"], dtype=float)
+    else:
+        jitter = np.zeros(len(t))
+        jitter[1:] = np.hypot(*np.diff(shift, axis=0).T) * rate
     usable = duration - 2 * EDGE
     if usable < 1.5:
         return []
@@ -103,7 +107,7 @@ def broll_windows(sig, duration: float, cuts: list[float], speech: list[tuple[fl
     for s in starts:
         e = s + length
         mask = (t >= s) & (t < e)
-        if mask.sum() < 3 or any(s < c < e for c in cuts):
+        if mask.sum() < (2 if sparse else 3) or any(s < c < e for c in cuts):
             continue
         brightness = float(sig["brightness"][mask].mean())
         # Only real shake counts against a stretch: a camera following the action is fine.
