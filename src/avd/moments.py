@@ -454,6 +454,16 @@ def reacting(con: sqlite3.Connection) -> dict[int, float]:
     return out
 
 
+SECONDS_PER_CLIP = 20  # a close look at one whole clip, on a typical GPU
+
+
+def caps(settings: dict) -> tuple[int, int]:
+    """How many clips get a close look: (in each event, in all). A deep scan looks at every
+    clip worth showing; otherwise the most promising few of each event."""
+    per, most = (10_000, 10_000) if settings.get("deep_scan") else (5, 80)
+    return int(settings.get("look_per_event") or per), int(settings.get("look_clips") or most)
+
+
 def picks_for_highlights(con: sqlite3.Connection, cands: list, per_event: int = 5, most: int = 80) -> list[int]:
     """The clips worth a close look before the highlights are chosen: in each event, those
     whose best moment scored highest, with a lift for clips where people can be heard reacting."""

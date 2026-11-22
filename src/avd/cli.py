@@ -440,8 +440,7 @@ def direct(project: ProjectOpt = None):
 
         if not story:
             enter("look")
-            look(moments.picks_for_highlights(con, edit.candidates(con, proj.root), int(proj.settings.get("look_per_event", 5)),
-                                              int(proj.settings.get("look_clips", 80))))
+            look(moments.picks_for_highlights(con, edit.candidates(con, proj.root), *moments.caps(proj.settings)))
         enter("read")
         d = director.direct(con, proj.root, proj.settings, write, note, enter)
         console.print(f"Director ({d['model']}): {d['events']} events weighed" + (f", [red]{d['failed']} failed[/red]" if d["failed"] else ""))

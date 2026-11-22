@@ -29,6 +29,7 @@ DEFAULT_SETTINGS = {
     "mood": "",  # the feeling you want, e.g. "Warm and nostalgic"; guides which moments are chosen
     "story": "",  # the planning model's outline of the year, written when it directs the film
     "describe_parallel": 2,  # requests sent to the model at once
+    "deep_scan": False,  # a close look at every video, not only the most promising of each event (hours)
     # Only media taken between these dates (YYYY-MM-DD, inclusive) is used; empty means no limit
     "date_from": "",
     "date_to": "",

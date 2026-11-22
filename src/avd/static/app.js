@@ -1072,6 +1072,7 @@ function renderSetup() {
       set.telling === 'story' ? h('p', { class: 'dim small', style: 'margin-top:-4px' },
         'The planning model reads every line that was said, with its exact time, picks whole passages (an explanation from its start to its end), and writes them into a script. ',
         'Long passages cut away to the pictures being talked about while the words carry on.') : null,
+      deepScan(set, save),
       h('div', { class: 'field' }, h('span', {}, 'Mood'), moodInput),
       moodChips,
       h('label', { class: 'field', style: 'margin-top:14px' }, 'About your family, and what matters in this film',
@@ -1199,6 +1200,24 @@ async function renderFilm() {
   drawFilm(page);
   pollRender();
   pollSmart();
+}
+
+// Deep scan: a close look, frame by frame, at every clip worth showing instead of the most
+// promising few of each event. Hours on a big library, but the film catches more of what matters.
+function deepScan(set, save) {
+  const s = S.project.summary || {};
+  const left = Math.max(0, (s.videos || 0) - (s.looked || 0));
+  const hours = left * 20 / 3600;
+  const time = !left ? 'Every clip has had its close look already.'
+    : hours < 1 ? `About ${Math.max(5, Math.round(hours * 60 / 5) * 5)} minutes for ${num(left)} videos on a typical GPU.`
+    : `Roughly ${Math.max(1, Math.floor(hours * 0.7))} to ${Math.ceil(hours)} hours for ${num(left)} videos on a typical GPU; it can run overnight, and what is looked at is remembered.`;
+  return h('div', { class: 'field' },
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.deep_scan, onchange: e => save({ deep_scan: e.target.checked }).then(() => show('setup')) }),
+      ' Deep scan: look closely at every video'),
+    h('p', { class: 'dim small', style: 'margin:4px 0 0 24px' },
+      'Direct always looks frame by frame at the moments it hears or sees (the first rip of the paper, the laugh that follows), but only in the most promising clips of each day. ',
+      'A deep scan does this for every video, so no moment is missed. ',
+      set.deep_scan ? time : ''));
 }
 
 // Who plans the film: a model on this computer (the default, nothing leaves it), or Claude or an

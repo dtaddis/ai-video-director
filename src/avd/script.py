@@ -427,7 +427,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
 
         if enter:
             enter("look")
-        look(moments.picks_for_story(con, candidates, int(settings.get("look_clips", 80))))
+        look(moments.picks_for_story(con, candidates, moments.caps(settings)[1]))
         if enter:
             enter("film")
     if progress:

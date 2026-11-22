@@ -202,3 +202,10 @@ def test_a_short_last_picture_has_no_empty_row():
     sheets = understand.grids([frame] * 6, [f"{k}s" for k in range(6)])
     shapes = [cv2.imdecode(np.frombuffer(s, np.uint8), cv2.IMREAD_COLOR).shape[:2] for s in sheets]
     assert shapes == [(186, 326), (90, 326)]
+
+
+def test_a_deep_scan_looks_at_every_clip():
+    assert moments.caps({}) == (5, 80)
+    per, most = moments.caps({"deep_scan": True})
+    assert per >= 1000 and most >= 1000
+    assert moments.caps({"deep_scan": True, "look_clips": 300}) == (per, 300)  # a set number still wins

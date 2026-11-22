@@ -161,6 +161,7 @@ class Settings(BaseModel):
     crossfades: str | None = None
     telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
     story_share: float | None = None  # in a story, the share of the film that is people speaking
+    deep_scan: bool | None = None  # a close look at every clip worth showing, not only the most promising
     planner_model: str | None = None
     planner_provider: str | None = None  # 'local' | 'claude' | 'openai'
     cloud_model: str | None = None

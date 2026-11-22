@@ -210,3 +210,9 @@ def test_quit_closes_the_app_and_says_what_carries_on(client):
     assert client.get("/api/busy").json() == {"busy": []}
     assert client.post("/api/quit", json={}).json() == {"quitting": True, "left_running": []}
     assert closed == [True]  # told the server to stop, after answering
+
+
+def test_deep_scan_is_a_project_setting(client):
+    assert client.get("/api/state").json()["project"]["summary"]["looked"] == 0
+    client.post("/api/settings", json={"deep_scan": True})
+    assert client.get("/api/state").json()["project"]["settings"]["deep_scan"] is True

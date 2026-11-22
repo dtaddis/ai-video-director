@@ -176,6 +176,8 @@ def run_events(proj: Project, con: sqlite3.Connection) -> int:
 
 
 def summary(con: sqlite3.Connection) -> dict:
+    from .moments import LOOK_STAGE
+
     """Counts for the status command and the report. Contains no media content."""
     one = lambda sql: con.execute(sql).fetchone()[0]  # noqa: E731
     return {
@@ -200,4 +202,5 @@ def summary(con: sqlite3.Connection) -> dict:
         "faces": one("SELECT COUNT(*) FROM faces"),
         "people": one("SELECT COUNT(*) FROM people"),
         "events": one("SELECT COUNT(*) FROM events"),
+        "looked": con.execute("SELECT COUNT(*) FROM done WHERE stage = ?", (LOOK_STAGE,)).fetchone()[0],
     }
