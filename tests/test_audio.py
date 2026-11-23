@@ -33,3 +33,11 @@ def test_a_shriek_never_passes_the_ceiling_and_silence_is_not_pumped_up():
     assert np.abs(out).max() <= audio.db_to_gain(-2.0) * 1.05
     hiss = (np.random.default_rng(4).normal(size=(3 * audio.SR, 2)) * 1e-4).astype(np.float32)
     assert audio.loudness_db(audio.level(hiss, -18.0)) < audio.loudness_db(hiss) + 21  # no more than the largest boost
+
+
+def test_the_mix_never_reaches_full_scale():
+    x = talking(2, -12, 5) * 4  # far too loud: would clip
+    out = audio.limit(x)
+    assert np.abs(out).max() <= audio.db_to_gain(-1.0) + 1e-6
+    quiet = talking(2, -30, 6)
+    assert np.allclose(audio.limit(quiet), quiet)  # sound well under the ceiling is left alone

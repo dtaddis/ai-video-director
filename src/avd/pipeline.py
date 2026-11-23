@@ -89,76 +89,88 @@ def _store_visual(con: sqlite3.Connection, res: dict, signals_only: bool = False
 
 def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None,
                say: Callable[[str], None] = lambda s: None) -> dict:
+    """Transcribe every recording, and while each one's sound is in memory take its voice-prints
+    and listen for laughter and other reactions. The graphics card transcribes one file while
+    the next files are read from the drive and the last one's voices and sounds are worked out
+    on the processor, so none of them waits for the others."""
     todo = db.pending(con, "speech", "kind = 'video' AND has_audio = 1", readable=True)[:limit]
     if not todo:
         return {"processed": 0, "failed": 0, "segments": 0}
-    from . import speech, voices
-
     from concurrent.futures import ThreadPoolExecutor
+
+    from . import speech, voices
 
     model, description = speech.load_model(proj.settings["whisper_model"])
     say(f"Speech model: {description}")
-    # While the sound is in memory, listen for laughter and other reactions too, on the
-    # processor while the graphics card transcribes: one read of each file instead of two.
     tagger = None
     try:
         tagger = sounds_mod.tagger()
     except Exception as exc:  # noqa: BLE001  (the sound pass can still run on its own later)
         say(f"Sound tagger unavailable: {exc}")
-    listening = ThreadPoolExecutor(1)
-    heard_jobs: list = []
-    failed = segments = 0
-    for n, r in enumerate(track(todo, len(todo), "Transcribing speech"), start=1):
-        try:
-            audio = speech.decode_audio(r["path"])
-            if tagger is not None and not db.is_done(con, r["id"], "sounds"):
-                heard_jobs.append((r["id"], listening.submit(lambda a=audio: sounds_mod.tag(tagger, a) + sounds_mod.sudden(a))))
-            found = speech.transcribe(model, r["path"], proj.settings["language"], audio=audio)
-        except Exception as exc:
-            failed += 1
-            db.mark_failed(con, r["id"], "speech", f"{type(exc).__name__}: {exc}")
-            continue
-        heard_jobs = _store_heard(con, heard_jobs, wait=False)
-        # While the sound is in memory, take each stretch's voice-print (used to tell who is talking).
+    want_sounds = {r["id"] for r in todo if tagger is not None and not db.is_done(con, r["id"], "sounds")}
+
+    def after(mid: int, audio, found: list[dict]):
+        """On the processor: each stretch's voice-print, and the sounds heard."""
         for s in found:
             s["voice"] = None
             part = audio[int(s["t0"] * 16000): int(s["t1"] * 16000)]
             if len(part) >= voices.MIN_SECONDS * 16000:
                 try:
                     s["voice"] = voices.voiceprint(part).tobytes()
-                except Exception:
-                    pass  # voices are a refinement; never lose a transcript over one
-        con.execute("DELETE FROM speech WHERE media_id = ?", (r["id"],))
-        con.executemany(
-            "INSERT INTO speech (media_id, t0, t1, text, language, avg_logprob, no_speech_prob, words, voice) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [(r["id"], s["t0"], s["t1"], s["text"], s["language"], s["avg_logprob"], s["no_speech_prob"], json.dumps(s["words"]), s["voice"])
-             for s in found],
-        )
-        db.mark_done(con, r["id"], "speech")
-        segments += len(found)
-        con.commit()
-    _store_heard(con, heard_jobs, wait=True)
-    listening.shutdown()
+                except Exception:  # noqa: BLE001  (voices are a refinement; never lose a transcript over one)
+                    pass
+        heard = None
+        if mid in want_sounds:
+            try:
+                heard = sounds_mod.tag(tagger, audio) + sounds_mod.sudden(audio)
+            except Exception:  # noqa: BLE001  (left for the sound pass to try again)
+                heard = None
+        return mid, found, heard
+
+    failed = segments = 0
+    ahead = 4
+    with ThreadPoolExecutor(2) as reading, ThreadPoolExecutor(1) as working:
+        loads = {i: reading.submit(speech.decode_audio, todo[i]["path"]) for i in range(min(ahead, len(todo)))}
+        pending: list = []
+
+        def store(wait: bool) -> None:
+            nonlocal segments
+            keep = []
+            for fut in pending:
+                if not wait and not fut.done():
+                    keep.append(fut)
+                    continue
+                mid, found, heard = fut.result()
+                con.execute("DELETE FROM speech WHERE media_id = ?", (mid,))
+                con.executemany(
+                    "INSERT INTO speech (media_id, t0, t1, text, language, avg_logprob, no_speech_prob, words, voice) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(mid, s["t0"], s["t1"], s["text"], s["language"], s["avg_logprob"], s["no_speech_prob"], json.dumps(s["words"]), s["voice"])
+                     for s in found])
+                db.mark_done(con, mid, "speech")
+                if heard is not None:
+                    con.execute("DELETE FROM sounds WHERE media_id = ?", (mid,))
+                    con.executemany("INSERT INTO sounds (media_id, t0, t1, label, score) VALUES (?, ?, ?, ?, ?)", [(mid, *h) for h in heard])
+                    db.mark_done(con, mid, "sounds")
+                segments += len(found)
+                con.commit()
+            pending[:] = keep
+
+        for i, r in enumerate(track(todo, len(todo), "Transcribing speech")):
+            if i + ahead < len(todo):
+                loads[i + ahead] = reading.submit(speech.decode_audio, todo[i + ahead]["path"])
+            try:
+                audio = loads.pop(i).result()
+                found = speech.transcribe(model, r["path"], proj.settings["language"], audio=audio)
+            except Exception as exc:
+                failed += 1
+                db.mark_failed(con, r["id"], "speech", f"{type(exc).__name__}: {exc}")
+                con.commit()
+                continue
+            pending.append(working.submit(after, r["id"], audio, found))
+            store(wait=False)
+        store(wait=True)
     con.commit()
     return {"processed": len(todo) - failed, "failed": failed, "segments": segments}
-
-
-def _store_heard(con: sqlite3.Connection, jobs: list, wait: bool) -> list:
-    """Save the sounds heard in files whose listening has finished; return those still going."""
-    left = []
-    for mid, fut in jobs:
-        if not wait and not fut.done():
-            left.append((mid, fut))
-            continue
-        try:
-            heard = fut.result()
-        except Exception:  # noqa: BLE001  (left for the sound pass to try again)
-            continue
-        con.execute("DELETE FROM sounds WHERE media_id = ?", (mid,))
-        con.executemany("INSERT INTO sounds (media_id, t0, t1, label, score) VALUES (?, ?, ?, ?, ?)", [(mid, *h) for h in heard])
-        db.mark_done(con, mid, "sounds")
-    con.commit()
-    return left
 
 
 def run_sounds(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None) -> dict:

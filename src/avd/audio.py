@@ -172,6 +172,31 @@ def level(audio: np.ndarray, target_db: float, max_boost_db: float = 20.0, max_c
     return out.astype(np.float32)
 
 
+def limit(audio: np.ndarray, ceiling_db: float = -1.0) -> np.ndarray:
+    """The last step of the mix: music and speech together never pass the ceiling. The gain
+    dips a moment before a peak and comes back over a fifth of a second, so it is not heard."""
+    hop = SR // 100  # 10 ms
+    n = len(audio) // hop
+    if n < 3:
+        return np.clip(audio, -1.0, 1.0)
+    ceiling = db_to_gain(ceiling_db)
+    peak = np.abs(audio[: n * hop]).reshape(n, -1).max(axis=1)
+    if len(audio) > n * hop:
+        peak[-1] = max(peak[-1], float(np.abs(audio[n * hop:]).max()))
+    want = np.minimum(1.0, ceiling / np.maximum(peak, 1e-9))
+    ahead = np.minimum.reduce([np.roll(want, -s) for s in range(3)])
+    ahead[-2:] = want[-2:]
+    gain = np.empty(n)
+    g = 1.0
+    back = 1 - np.exp(-1 / 20.0)  # about 0.2 s to recover
+    for i in range(n):
+        g = ahead[i] if ahead[i] < g else g + (ahead[i] - g) * back
+        gain[i] = g
+    per_sample = np.interp(np.arange(len(audio)), (np.arange(n) + 0.5) * hop, gain).astype(np.float32)
+    out = audio * (per_sample[:, None] if audio.ndim == 2 else per_sample)
+    return np.clip(out, -ceiling, ceiling)
+
+
 def write_wav(path: Path, audio: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as w:

@@ -64,6 +64,11 @@ def decode_audio(path: str, rate: int = 16000):
     with av.open(path) as c:
         if not c.streams.audio:
             return np.zeros(0, dtype=np.float32)
+        # Tell the reader to skip the picture: without this it still reads every video packet
+        # off the drive, which on a big 4K file is most of the time.
+        for s in c.streams:
+            if s.type != "audio":
+                s.discard = av.stream.Discard.all
         resampler = av.AudioResampler(format="s16", layout="mono", rate=rate)
         for packet in c.demux(c.streams.audio[0]):
             try:

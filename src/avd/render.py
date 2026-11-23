@@ -283,7 +283,7 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
     fade = min(n // 2, 4 * audio.SR)
     if fade:
         bed[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
-    return np.clip(clips + bed, -1.0, 1.0), bed
+    return audio.limit(clips + bed), bed  # never touches full scale, even where music and a shriek meet
 
 
 def plan_transitions(shots: list[Shot], settings: dict, fps: int) -> int:
