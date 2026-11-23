@@ -72,8 +72,10 @@ def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
     """Group voice-prints into voices, keep the names you gave, suggest names for the
     rest from who is on screen, and write each stretch of speech's speaker."""
     rows = con.execute("SELECT id, media_id, t0, t1, voice FROM speech WHERE voice IS NOT NULL").fetchall()
-    named = [(r["name"], np.frombuffer(r["centroid"], dtype=np.float32)) for r in con.execute(
-        "SELECT name, centroid FROM voices WHERE name IS NOT NULL AND suggested = 0 AND centroid IS NOT NULL")]
+    # What you told it about voices before: their names, and which is the person filming.
+    named = [(r["name"] if not r["suggested"] else None, bool(r["camera"]), np.frombuffer(r["centroid"], dtype=np.float32))
+             for r in con.execute("SELECT name, suggested, camera, centroid FROM voices "
+                                  "WHERE ((name IS NOT NULL AND suggested = 0) OR camera = 1) AND centroid IS NOT NULL")]
     con.execute("DELETE FROM voices")
     con.execute("UPDATE speech SET voice_id = NULL, speaker = NULL")
     if not rows:
@@ -113,12 +115,14 @@ def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
         count += 1
         centroid = emb[idx].sum(axis=0)
         centroid /= max(1e-9, float(np.linalg.norm(centroid)))
-        name, suggested = None, 0
+        name, suggested, camera = None, 0, 0
         if named:
-            sims = [float(centroid @ c) for _, c in named]
+            sims = [float(centroid @ c) for _, _, c in named]
             if max(sims) >= 0.6:
-                name = named[int(np.argmax(sims))][0]
-        if name is None:
+                name, camera = named[int(np.argmax(sims))][:2]
+                camera = int(camera)
+        # Never guess the camera person's name from who is on screen: they are the one not in it.
+        if name is None and not camera:
             votes: dict[str, int] = {}
             for i in idx:
                 r = rows[int(i)]
@@ -131,8 +135,8 @@ def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
                     name, suggested = best, 1
         # The example to play back: a longish stretch close to the middle of the group.
         sample = rows[int(idx[np.argmax((emb[idx] @ centroid) * np.minimum(length[idx], 4.0))])]["id"]
-        con.execute("INSERT INTO voices (id, name, suggested, n_segments, centroid, sample_speech) VALUES (?, ?, ?, ?, ?, ?)",
-                    (count, name, suggested, len(idx), centroid.astype(np.float32).tobytes(), sample))
+        con.execute("INSERT INTO voices (id, name, suggested, camera, n_segments, centroid, sample_speech) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (count, name, suggested, camera, len(idx), centroid.astype(np.float32).tobytes(), sample))
         con.executemany("UPDATE speech SET voice_id = ?, speaker = ? WHERE id = ?", [(count, name, rows[int(i)]["id"]) for i in idx])
     con.commit()
     return count
@@ -142,4 +146,58 @@ def set_name(con: sqlite3.Connection, voice_id: int, name: str | None) -> None:
     name = (name or "").strip() or None
     con.execute("UPDATE voices SET name = ?, suggested = 0 WHERE id = ?", (name, voice_id))
     con.execute("UPDATE speech SET speaker = ? WHERE voice_id = ?", (name, voice_id))
+    _watch_again(con, "SELECT DISTINCT media_id FROM speech WHERE voice_id = ?", (voice_id,))
     con.commit()
+
+
+def set_camera(con: sqlite3.Connection, voice_id: int, camera: bool) -> None:
+    """Mark a voice as the person filming (or not). A name that was only a guess from who was
+    on screen is dropped: for the person filming, that guess is someone else."""
+    con.execute("UPDATE voices SET camera = ? WHERE id = ?", (int(camera), voice_id))
+    if camera:
+        con.execute("UPDATE voices SET name = NULL, suggested = 0 WHERE id = ? AND suggested = 1", (voice_id,))
+        con.execute("UPDATE speech SET speaker = (SELECT name FROM voices WHERE id = ?) WHERE voice_id = ?", (voice_id, voice_id))
+    _watch_again(con, "SELECT DISTINCT media_id FROM speech WHERE voice_id = ?", (voice_id,))
+    con.commit()
+
+
+def set_filmed_by(con: sqlite3.Connection, media_ids: list[int], name: str | None) -> None:
+    """Who held the camera for these clips, when it was not the usual person (None: the usual one)."""
+    name = (name or "").strip() or None
+    con.executemany("UPDATE media SET filmed_by = ? WHERE id = ?", [(name, m) for m in media_ids])
+    _watch_again(con, f"SELECT id FROM media WHERE id IN ({','.join('?' * len(media_ids))})", tuple(media_ids))
+    con.commit()
+
+
+def _watch_again(con: sqlite3.Connection, sql: str, args: tuple) -> None:
+    """The vision model read these clips with the old idea of who was talking: have it watch
+    them again next time (its old notes are kept until then)."""
+    ids = [r[0] for r in con.execute(sql, args)]
+    con.executemany("DELETE FROM done WHERE media_id = ? AND stage = 'describe'", [(m,) for m in ids])
+
+
+class Speakers:
+    """Who said each line, as the models are told it. Lines from behind the camera say so, so
+    the person filming is never taken for someone in the picture."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self.camera = {r["id"]: r["name"] for r in con.execute("SELECT id, name FROM voices WHERE camera = 1")}
+        self.filmed_by = {r["id"]: r["filmed_by"] for r in con.execute("SELECT id, filmed_by FROM media WHERE filmed_by IS NOT NULL")}
+
+    def behind(self, media_id: int, voice_id: int | None, speaker: str | None) -> bool:
+        """Was this line said by whoever was filming?"""
+        holder = self.filmed_by.get(media_id)
+        if holder:  # someone else filmed this one: only their own words come from behind the camera
+            return bool(speaker) and speaker.casefold() == holder.casefold()
+        return voice_id in self.camera
+
+    def label(self, media_id: int, voice_id: int | None, speaker: str | None) -> str | None:
+        """'Ann', 'Ann, behind the camera', 'the person filming, behind the camera', or None."""
+        if self.behind(media_id, voice_id, speaker):
+            who = speaker or self.filmed_by.get(media_id) or self.camera.get(voice_id) or "the person filming"
+            return f"{who}, behind the camera"
+        return speaker
+
+
+BEHIND_RULE = ("A speaker marked 'behind the camera' is the person filming: heard but not in the picture. "
+               "Never describe them as one of the people seen, and never take their words as said by someone in shot.")

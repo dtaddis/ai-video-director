@@ -202,7 +202,9 @@ MIGRATIONS = [
     ("people", "hidden", "INTEGER DEFAULT 0"),
     ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
     ("edit_items", "moment", "TEXT"),
-    ("visual", "detail", "TEXT"),  # 'quick' when only sampled at keyframes; a deep scan looks again  # what happens in the shot, beat by beat, when it was cut around a moment
+    ("visual", "detail", "TEXT"),
+    ("voices", "camera", "INTEGER DEFAULT 0"),  # 1: the person filming; heard, never seen
+    ("media", "filmed_by", "TEXT"),  # who held the camera, when it was not the usual person  # 'quick' when only sampled at keyframes; a deep scan looks again  # what happens in the shot, beat by beat, when it was cut around a moment
 ]
 
 

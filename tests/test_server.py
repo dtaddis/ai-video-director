@@ -216,3 +216,20 @@ def test_deep_scan_is_a_project_setting(client):
     assert client.get("/api/state").json()["project"]["summary"]["looked"] == 0
     client.post("/api/settings", json={"deep_scan": True})
     assert client.get("/api/state").json()["project"]["settings"]["deep_scan"] is True
+
+
+def test_who_filmed_a_clip_and_the_camera_voice(client, tmp_path):
+    con = db.connect(tmp_path / "projects" / "test" / "library.db")
+    mid = con.execute("SELECT id FROM media WHERE kind = 'video'").fetchone()[0]
+    con.execute("INSERT INTO voices (id, name, suggested, n_segments) VALUES (1, 'Robin', 1, 5)")
+    con.execute("INSERT INTO speech (media_id, t0, t1, text, voice_id, speaker) VALUES (?, 0, 1, 'Wow', 1, 'Robin')", (mid,))
+    con.commit()
+    con.close()
+    (v,) = client.post("/api/voices/1", json={"camera": True}).json()["voices"]
+    assert v["camera"] and v["name"] is None  # the guess from who was on screen is dropped
+    (v,) = client.post("/api/voices/1", json={"name": "Dad"}).json()["voices"]
+    assert v["camera"] and v["name"] == "Dad"
+    assert client.get(f"/api/media/{mid}").json()["speech"][0]["speaker"] == "Dad, behind the camera"
+    client.post("/api/filmed_by", json={"media_ids": [mid], "name": "Grandma"})
+    d = client.get(f"/api/media/{mid}").json()
+    assert d["filmed_by"] == "Grandma" and d["speech"][0]["speaker"] == "Dad"

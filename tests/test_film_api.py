@@ -73,7 +73,7 @@ def test_smart_status_voices_and_descriptions(client, film):  # noqa: F811
     assert status["describe_pending"] == 12 and status["planner_elsewhere"] is False
 
     heard = client.get("/api/voices").json()["voices"]
-    assert heard == [{"id": 1, "name": "Robin", "suggested": True, "n_segments": 6, "media_id": first, "t0": 1.0, "t1": 1.9}]
+    assert heard == [{"id": 1, "name": "Robin", "suggested": True, "camera": False, "n_segments": 6, "media_id": first, "t0": 1.0, "t1": 1.9}]
     renamed = client.post("/api/voices/1", json={"name": "Mia"}).json()["voices"][0]
     assert renamed["name"] == "Mia" and renamed["suggested"] is False
     assert client.post("/api/voices/9", json={"name": "x"}).status_code == 404

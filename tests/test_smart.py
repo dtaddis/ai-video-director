@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from avd import director, edit, llm, pipeline, understand, voices
+from avd import db, director, edit, llm, pipeline, understand, voices
 
 from test_film import film  # noqa: F401  (fixture)
 
@@ -181,3 +181,48 @@ def test_the_director_is_told_the_mood_and_the_cast(film):  # noqa: F811
     assert "Stars (the film is about them): Mia." in text and "Co-stars: Anna." in text and "Supporting characters: Grandma." in text
     assert "Stranger" not in text and "Neighbour" not in text  # hidden people and unranked names are not cast
     assert director._brief({"brief": "", "mood": ""}) == ""
+
+
+def test_the_voice_behind_the_camera_is_never_taken_for_someone_in_shot(film):  # noqa: F811
+    proj, con, first = film
+    rng = np.random.default_rng(4)
+    centres = rng.normal(size=(2, 256))
+    con.execute("DELETE FROM speech")
+    con.execute("INSERT INTO people (id, name, n_faces, n_media) VALUES (1, 'Robin', 9, 1)")
+    for i in range(12):
+        who = i % 2  # Dad films and talks while Robin, the only one in shot, says nothing; a second voice off screen
+        v = centres[who] + 0.3 * rng.normal(size=256)
+        text = "Look at the paper!" if who == 0 else "Hello"
+        con.execute("INSERT INTO speech (media_id, t0, t1, text, voice) VALUES (?, ?, ?, ?, ?)",
+                    (first, i * 10.0, i * 10.0 + 2.0, text, (v / np.linalg.norm(v)).astype(np.float32).tobytes()))
+        if who == 0:
+            con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, person_id) VALUES (?, ?, 0, 0, .1, .1, .9, 80, 1)", (first, i * 10.0 + 1.0))
+    db.mark_done(con, first, "describe")
+    con.commit()
+    voices.rebuild(con)
+    dad = lambda: con.execute("SELECT v.* FROM voices v JOIN speech s ON s.voice_id = v.id WHERE s.text = 'Look at the paper!' LIMIT 1").fetchone()  # noqa: E731
+    v = dad()
+    assert v["name"] == "Robin" and v["suggested"] == 1  # the old mistake: the one on screen gets the words
+    voices.set_camera(con, v["id"], True)
+    v = dad()
+    assert v["name"] is None and v["camera"] == 1  # the guess is dropped
+    assert not db.is_done(con, first, "describe")  # to be watched again with the right idea
+    voices.set_name(con, v["id"], "Dad")
+    voices.rebuild(con)
+    v = dad()
+    assert (v["name"], v["camera"], v["suggested"]) == ("Dad", 1, 0)  # remembered through regrouping
+
+    media = con.execute("SELECT m.* FROM media m WHERE id = ?", (first,)).fetchone()
+    text = understand.jobs_for(con, proj.root, media)[0]["text"]
+    assert '(Dad, behind the camera) "Look at the paper!"' in text and "behind the camera" in text.split("Speech heard")[0]
+    told = "\n".join(d.text for d in director.dossiers(con, proj.root))
+    assert "Dad, behind the camera: Look at the paper!" in told  # the planner hears it the same way
+
+    # Grandma filmed this one instead: Dad is in front of the camera, and her words are from behind it.
+    voices.set_filmed_by(con, [first], "Grandma")
+    s = voices.Speakers(con)
+    assert s.label(first, v["id"], "Dad") == "Dad"
+    assert s.label(first, None, "Grandma") == "Grandma, behind the camera"
+    media = con.execute("SELECT m.* FROM media m WHERE id = ?", (first,)).fetchone()
+    text = understand.jobs_for(con, proj.root, media)[0]["text"]
+    assert "Filmed by Grandma" in text and '(Dad) "Look at the paper!"' in text

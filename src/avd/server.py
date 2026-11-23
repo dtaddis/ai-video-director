@@ -130,6 +130,12 @@ class RenderRequest(BaseModel):
 
 class VoiceEdit(BaseModel):
     name: str | None = None
+    camera: bool | None = None  # this voice is the person filming
+
+
+class FilmedBy(BaseModel):
+    media_ids: list[int]
+    name: str | None = None  # who held the camera; empty for the usual person
 
 
 class Settings(BaseModel):
@@ -576,8 +582,11 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
     @app.get("/api/media/{media_id}")
     def media_detail(media_id: int):
+        from .voices import Speakers
+
         c = con()
         r = media_row(c, media_id)
+        speakers = Speakers(c)
         v = c.execute("SELECT * FROM visual WHERE media_id = ?", (media_id,)).fetchone()
         out = {
             "id": r["id"], "name": Path(r["path"]).name, "path": r["path"], "kind": r["kind"], "captured_at": r["captured_at"],
@@ -585,8 +594,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             "duration": r["duration"], "size": r["size"], "choice": r["choice"], "trim_in": r["trim_in"], "trim_out": r["trim_out"],
             "browser_image": Path(r["path"]).suffix.lower() in BROWSER_IMAGES,
             "thumbs": [{"t": t["t"], "path": t["path"]} for t in c.execute("SELECT t, path FROM thumbs WHERE media_id = ? ORDER BY t", (media_id,))],
-            "speech": [{"t0": s["t0"], "t1": s["t1"], "text": s["text"], "speaker": s["speaker"]}
-                       for s in c.execute("SELECT t0, t1, text, speaker FROM speech WHERE media_id = ? ORDER BY t0", (media_id,))],
+            "speech": [{"t0": s["t0"], "t1": s["t1"], "text": s["text"], "speaker": speakers.label(media_id, s["voice_id"], s["speaker"])}
+                       for s in c.execute("SELECT t0, t1, text, speaker, voice_id FROM speech WHERE media_id = ? ORDER BY t0", (media_id,))],
+            "filmed_by": r["filmed_by"],
             "described": [json.loads(d["data"]) for d in c.execute("SELECT data FROM described WHERE media_id = ? ORDER BY t0", (media_id,))],
             "people": [p["person_id"] for p in c.execute("SELECT DISTINCT person_id FROM faces WHERE media_id = ? AND person_id IS NOT NULL", (media_id,))],
             "sharpness": v["sharpness"] if v else None, "shake": v["shake"] if v else None, "motion": v["motion"] if v else None,
@@ -1228,7 +1238,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     @app.get("/api/voices")
     def get_voices():
         c = con()
-        out = [{"id": v["id"], "name": v["name"], "suggested": bool(v["suggested"]), "n_segments": v["n_segments"],
+        out = [{"id": v["id"], "name": v["name"], "suggested": bool(v["suggested"]), "camera": bool(v["camera"]), "n_segments": v["n_segments"],
                 "media_id": v["media_id"], "t0": v["t0"], "t1": v["t1"]}
                for v in c.execute("SELECT v.*, s.media_id, s.t0, s.t1 FROM voices v LEFT JOIN speech s ON s.id = v.sample_speech ORDER BY v.n_segments DESC")]
         c.close()
@@ -1241,9 +1251,22 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         c = con()
         if c.execute("SELECT 1 FROM voices WHERE id = ?", (voice_id,)).fetchone() is None:
             raise HTTPException(404, "No such voice.")
-        voices.set_name(c, voice_id, body.name)
+        if "name" in body.model_fields_set:
+            voices.set_name(c, voice_id, body.name)
+        if body.camera is not None:
+            voices.set_camera(c, voice_id, body.camera)
         c.close()
         return get_voices()
+
+    @app.post("/api/filmed_by")
+    def filmed_by(body: FilmedBy):
+        """Who held the camera for these clips, when it was not the usual person."""
+        from . import voices
+
+        c = con()
+        voices.set_filmed_by(c, body.media_ids, body.name)
+        c.close()
+        return {"ok": True}
 
     def render_status() -> dict:
         p = proj()

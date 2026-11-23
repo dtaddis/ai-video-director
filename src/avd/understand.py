@@ -143,7 +143,15 @@ def jobs_for(con: sqlite3.Connection, root: Path, media: sqlite3.Row) -> list[di
         return [{"media_id": mid, "t0": 0.0, "t1": 0.0, "text": text, "images": [image], "schema": PHOTO_SCHEMA}]
 
     duration = media["duration"] or 0.0
-    speech = con.execute("SELECT t0, t1, text, speaker FROM speech WHERE media_id = ? ORDER BY t0", (mid,)).fetchall()
+    speech = con.execute("SELECT t0, t1, text, speaker, voice_id FROM speech WHERE media_id = ? ORDER BY t0", (mid,)).fetchall()
+    from .voices import BEHIND_RULE, Speakers
+
+    speakers = Speakers(con)
+    labels = [speakers.label(mid, s["voice_id"], s["speaker"]) for s in speech]
+    behind = any(speakers.behind(mid, s["voice_id"], s["speaker"]) for s in speech)
+    holder = media["filmed_by"] if "filmed_by" in media.keys() else None
+    camera = ((f"Filmed by {holder}, who is behind the camera and not in the picture.\n" if holder else "")
+              + (BEHIND_RULE + "\n" if behind or holder else ""))
     parts = 1 if duration <= 60 else int(np.ceil(duration / CHUNK))
     out = []
     for i in range(parts):
@@ -154,14 +162,15 @@ def jobs_for(con: sqlite3.Connection, root: Path, media: sqlite3.Row) -> list[di
         picks = [inside[j] for j in sorted({int(round(k)) for k in np.linspace(0, len(inside) - 1, min(FRAMES, len(inside)))})]
         frames = [labelled_frame(root, t["path"], [f for f in faces if abs(f["t"] - t["t"]) < 0.01]) for t in picks]
         images = grids(frames, [_clock(t["t"]) for t in picks])
-        said = [s for s in speech if s["t1"] > t0 and s["t0"] < t1]
-        lines = "\n".join(f"[{_clock(s['t0'])}] {'(' + s['speaker'] + ') ' if s['speaker'] else ''}\"{s['text']}\"" for s in said)[:1500]
+        said = [(s, who) for s, who in zip(speech, labels) if s["t1"] > t0 and s["t0"] < t1]
+        lines = "\n".join(f"[{_clock(s['t0'])}] {'(' + who + ') ' if who else ''}\"{s['text']}\"" for s, who in said)[:1500]
         span = "" if parts == 1 else f" This is the part from {_clock(t0)} to {_clock(t1)}."
         text = (
             f"A video recorded on {when:%A %d %B %Y}, {duration:.0f} seconds long, {source}.{span}\n"
             f"{len(picks)} frames follow in time order, taken at: {', '.join(_clock(t['t']) for t in picks)}. "
             + ("They are laid out four to a picture, read left to right then top to bottom, each stamped with its time.\n" if len(picks) > 2 else "\n")
             + who
+            + camera
             + (f"Speech heard (transcribed automatically, may contain errors):\n{lines}\n" if lines else "No speech was detected.\n")
             + "Describe this clip."
         )

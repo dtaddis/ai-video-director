@@ -47,7 +47,7 @@ FILM_VERSION = "3"  # bump when the film instructions change; the parts already 
 
 PART_SYSTEM = """You are the script editor of a film that is told mainly through what people say on camera.
 {brief}
-Below is part {part} of {parts} of the footage, in the order it was filmed. Each CLIP (c1, c2...) says when it was filmed, how long it is and what its pictures show, then lists every line spoken in it: a line id (L1, L2...), its time within the clip, and the words. A name in brackets is who is speaking, where known. Lines come from automatic transcription, so a few words may be wrong. A clip's 'sounds' are sounds other than speech and when they were heard (laughter, shrieks, cheering, paper tearing): signs that something happened there, worth showing.
+Below is part {part} of {parts} of the footage, in the order it was filmed. Each CLIP (c1, c2...) says when it was filmed, how long it is and what its pictures show, then lists every line spoken in it: a line id (L1, L2...), its time within the clip, and the words. A name in brackets is who is speaking, where known. A speaker marked 'behind the camera' is the person filming: heard, never seen in that clip, and often describing what the camera shows. Lines come from automatic transcription, so a few words may be wrong. A clip's 'sounds' are sounds other than speech and when they were heard (laughter, shrieks, cheering, paper tearing): signs that something happened there, worth showing.
 
 Choose the passages worth putting in the film. A passage is a run of consecutive lines from ONE clip, given by its first line (start) and last line (end). It must make sense on its own: it begins where a thought, story or explanation begins and ends where it ends. Never stop in the middle of an explanation and never begin halfway through one. Most passages are 10 to 60 seconds; an explanation that holds together can run to two minutes.
 Choose: explanations and stories (what happened here, the history, striking facts and figures), first reactions on arriving somewhere, funny or moving moments, the person making the film speaking to the camera, and whatever the film's description above asks for.
@@ -113,6 +113,9 @@ def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[lis
     Returns the parts and a lookup from the ids used in them (L12, c3) to the speech and media."""
     described = understand.for_media(con)
     confirmed = {r["id"]: r["name"] for r in con.execute("SELECT id, name FROM voices WHERE name IS NOT NULL AND NOT suggested")}
+    from .voices import Speakers
+
+    speakers = Speakers(con)
     lines_of: dict[int, list] = {}
     for s in con.execute("SELECT * FROM speech ORDER BY media_id, t0"):
         if (s["no_speech_prob"] or 0) > 0.6 or (s["avg_logprob"] or 0) < -1.0 or not (s["text"] or "").strip():
@@ -163,7 +166,8 @@ def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[lis
             n_line += 1
             lid = f"L{n_line}"
             ref["lines"][lid] = s
-            who = f"[{confirmed[s['voice_id']]}] " if s["voice_id"] in confirmed else ""
+            label = speakers.label(m["id"], s["voice_id"], confirmed.get(s["voice_id"]))
+            who = f"[{label}] " if label else ""
             line = f"  {lid} {_clock(s['t0'])}-{_clock(s['t1'])} {who}{s['text'].strip()}"
             if size + bsize + len(line) > part_chars and size + bsize > part_chars // 3:
                 # A long clip carries on into the next part.

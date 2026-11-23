@@ -71,6 +71,9 @@ It opens in your browser and is served only to this computer. **Quit** (top righ
   ● Plot character, ○ Extra. The film favours moments with the highest-ranked people. Two people seen in the same
   frame are never grouped together; if a card still holds two look-alikes, *check faces* shows its faces so you can
   tick the ones that are someone else and split them off, and the split is remembered.
+  Voices are grouped too. Tick *Behind the camera* on the voice of whoever usually films: it is heard but never
+  seen, so its words are never taken for someone in the picture (the app's guess for that voice is otherwise the
+  person on screen). When someone else filmed a clip, say who under *Filmed by* in the clip itself.
 - **Film** – press *Direct* and watch it work: the stages, each decision as it is made, and the time left. A story
   film shows its script: outline, chapters and each passage with what is said. Then render, or export for Resolve
   (cutaways go on the track above, so the speaker's shot and sound stay underneath). *Open the full script* shows the

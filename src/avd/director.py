@@ -42,7 +42,7 @@ RULES_VERSION = "4"  # bump when the instructions below change, so stored answer
 
 EVENT_SYSTEM = """You are helping a family choose the highlights for their film of the year.
 {brief}
-You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known), the sounds heard other than speech (laughter, shrieks, cheering), and candidate moments with ids like m3. A candidate marked 'moment' was looked at frame by frame and is cut around something happening: the action, then the reaction to it.
+You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known; a speaker marked 'behind the camera' is the person filming, heard but never in the picture, so never one of the people described as seen), the sounds heard other than speech (laughter, shrieks, cheering), and candidate moments with ids like m3. A candidate marked 'moment' was looked at frame by frame and is cut around something happening: the action, then the reaction to it.
 
 Reply with:
 - title: at most 6 words and specific to what happened ("Sixth birthday party at home", "Learning to ride without stabilisers"), never generic ("Family time"). Say "first" only if the words spoken or the descriptions say it was a first time.
@@ -106,7 +106,12 @@ def dossiers(con: sqlite3.Connection, root: Path, cands: list[edit.Candidate] | 
     cands = cands if cands is not None else edit.candidates(con, root)
     described = understand.for_media(con)
     speech: dict[int, list] = {}
-    for s in con.execute("SELECT media_id, t0, t1, text, speaker FROM speech ORDER BY media_id, t0"):
+    from .voices import Speakers
+
+    speakers = Speakers(con)
+    for s in con.execute("SELECT media_id, t0, t1, text, speaker, voice_id FROM speech ORDER BY media_id, t0"):
+        s = dict(s)
+        s["speaker"] = speakers.label(s["media_id"], s["voice_id"], s["speaker"])  # 'Ann, behind the camera' when filming
         speech.setdefault(s["media_id"], []).append(s)
     media = {r["id"]: r for r in con.execute("SELECT id, kind, path, captured_at, duration, origin FROM media")}
     people: dict[int, set] = {}

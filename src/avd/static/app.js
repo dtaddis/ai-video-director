@@ -590,6 +590,11 @@ async function renderLightbox() {
         h('button', { onclick: () => setTrim('clear') }, 'Whole clip'))) : null,
     cast.length ? h('div', {}, h('h3', {}, 'People'),
       h('div', { class: 'chips', style: 'margin-top:6px' }, ...cast.map(q => h('span', { class: `chip ${q.tier || ''}`, title: tierOf(q.tier) ? tierOf(q.tier).label : '' }, personLabel(q))))) : null,
+    d.kind === 'video' ? h('label', { class: 'field small', style: 'margin:0', title: 'Leave empty when it was the usual person (the voice marked Behind the camera in People)' },
+      'Filmed by', h('input', { type: 'text', value: d.filmed_by || '', placeholder: 'the usual person', 'aria-label': 'Filmed by',
+        onchange: async e => {
+          try { await api('/api/filmed_by', { media_ids: [d.id], name: e.target.value }); toast('Saved. This clip will be watched again at the next Direct.'); } catch (err) { toast(err.message); }
+        } })) : null,
     d.speech.length ? h('div', {}, h('h3', {}, 'What was said'),
       h('div', { class: 'transcript', style: 'margin-top:6px' }, ...d.speech.map(s =>
         h('button', { onclick: () => { const v = $('video', box); if (v) { v.currentTime = s.t0; v.play(); } } },
@@ -797,7 +802,9 @@ async function renderVoices(page, names) {
     h('h2', {}, 'Voices'),
     h('p', { class: 'hint' }, 'Speech that sounds like the same person is grouped, so transcripts can say who is talking. ',
       'A name in italics is a guess from who was on screen: retype it to confirm, or correct it. ',
-      'Whoever holds the camera is heard but never seen, so that voice needs naming by hand. Short phrases and children are often grouped wrongly.'));
+      'Whoever holds the camera is heard but never seen, so the guess for that voice is usually someone else: tick ',
+      h('b', {}, 'Behind the camera'), ' on it (and name it if you like), and its words are never taken for someone in the picture. ',
+      'If someone else filmed a clip, say so in the clip itself (Library, open the clip, Filmed by). Short phrases and children are often grouped wrongly.'));
   const grid = h('div', { class: 'pgrid' });
   for (const v of voices.slice(0, 40)) {
     grid.append(h('div', { class: 'pcard' },
@@ -810,6 +817,15 @@ async function renderVoices(page, names) {
         onchange: async e => {
           try { await api(`/api/voices/${v.id}`, { name: e.target.value }); e.target.style.fontStyle = 'normal'; } catch (err) { toast(err.message); }
         } }),
+      h('label', { class: 'check small', title: 'This is the person filming: heard, never in the picture' },
+        h('input', { type: 'checkbox', checked: !!v.camera, onchange: async e => {
+          try {
+            const fresh = (await api(`/api/voices/${v.id}`, { camera: e.target.checked })).voices.find(x => x.id === v.id);
+            const box = e.target.closest('.pcard').querySelector('input[type=text]');
+            if (fresh && box && box.value !== (fresh.name || '')) { box.value = fresh.name || ''; box.style.fontStyle = 'normal'; }
+            toast(e.target.checked ? 'Marked as the person filming. Clips with this voice will be watched again at the next Direct.' : 'No longer the person filming.');
+          } catch (err) { toast(err.message); }
+        } }), ' Behind the camera'),
       h('span', { class: 'dim small' }, `heard ${num(v.n_segments)} times${v.suggested ? ' · name is a guess' : ''}`)));
   }
   section.append(grid);
