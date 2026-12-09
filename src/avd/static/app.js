@@ -1293,26 +1293,31 @@ function plannerPicker(set, save) {
       : k === 'environment' ? `Using the ${env} set on this computer.`
       : `No key saved. Paste one, set ${env || 'the key'} on this computer, or ${c.keyHint}.`;
   };
-  // Claude's models are a short fixed list; OpenAI renames its models often, so pick from its list or type a name.
-  const modelField = provider === 'claude'
-    ? h('select', { 'aria-label': 'Claude model', style: 'max-width:420px', onchange: e => save({ cloud_model: e.target.value }) })
-    : h('input', { type: 'text', list: 'openai-models', value: set.openai_model || '', style: 'width:280px', 'aria-label': 'OpenAI model', spellcheck: 'false',
-      onchange: e => save({ openai_model: e.target.value }).catch(err => toast(err.message)) });
-  const options = h('datalist', { id: 'openai-models' });
+  // Both services: a drop-down of the models offered and those the key can use. OpenAI renames its
+  // models often, so its list ends with a choice to type any name.
+  const setting = provider === 'claude' ? 'cloud_model' : 'openai_model';
+  const OTHER = ' other';  // a value no model name can have
+  let chosen = set[setting] || '';
+  const pick = name => save({ [setting]: name }).then(() => { chosen = name; }).catch(err => toast(err.message));
+  const typed = h('input', { type: 'text', value: chosen, style: 'width:240px', 'aria-label': `${c.company} model name`, spellcheck: 'false',
+    placeholder: 'Model name', hidden: true, onchange: e => e.target.value.trim() && pick(e.target.value.trim()) });
+  const modelField = h('select', { 'aria-label': `${c.name} model`, style: 'max-width:420px', onchange: e => {
+    typed.hidden = e.target.value !== OTHER;
+    if (e.target.value === OTHER) typed.focus(); else pick(e.target.value);
+  } });
   const about = h('div', { class: 'dim small', style: 'margin-top:4px' }, '');
   const fill = cl => {
     if (cl.env) env = cl.env;
+    chosen = cl.model || chosen;
     const extra = cl.models.filter(x => x.about.startsWith('listed by')).length;
-    if (provider === 'claude') {
-      const models = cl.models.some(x => x.id === cl.model) ? cl.models : [{ id: cl.model, name: cl.model, about: 'chosen earlier' }, ...cl.models];
-      modelField.replaceChildren(...models.map(x => h('option', { value: x.id, selected: x.id === cl.model }, `${x.name}: ${x.about}`)));
-      about.textContent = extra ? `${extra} more listed by Anthropic for your key.` : 'Save a key, then Query models to list every Claude model your key can use.';
-    } else {
-      options.replaceChildren(...cl.models.map(x => h('option', { value: x.id }, x.about)));
-      about.textContent = extra
-        ? `${extra} more listed by OpenAI for your account. Choose one, or type any model name.`
-        : 'Type any OpenAI model name, or save a key and Query models to list the ones your account can use.';
-    }
+    const models = cl.models.some(x => x.id === chosen) ? cl.models : [{ id: chosen, name: chosen, about: 'chosen earlier' }, ...cl.models];
+    modelField.replaceChildren(...models.map(x => h('option', { value: x.id, selected: x.id === chosen },
+      x.name === x.id ? `${x.id} (${x.about})` : `${x.name}: ${x.about}`)));
+    if (provider === 'openai') modelField.append(h('option', { value: OTHER }, 'Another model: type its name…'));
+    typed.hidden = true;
+    about.textContent = extra
+      ? `${extra} more listed by ${c.company} for your key.`
+      : `Save a key, then Query models to list every model your key can use.`;
     showKey(cl.key);
   };
   const refresh = () => api('/api/models').then(m => fill(m.clouds[provider])).catch(() => {});
@@ -1344,7 +1349,7 @@ function plannerPicker(set, save) {
   };
   more.append(
     h('label', { class: 'field', style: 'margin:6px 0 0' }, `${c.name} model`,
-      h('div', { class: 'toolbar', style: 'margin:0' }, modelField, queryBtn), options),
+      h('div', { class: 'toolbar', style: 'margin:0' }, modelField, typed, queryBtn)),
     about,
     h('div', { class: 'toolbar', style: 'margin:8px 0 0' }, keyIn,
       h('button', { onclick: () => keyCall(keyIn.value) }, 'Save key'),

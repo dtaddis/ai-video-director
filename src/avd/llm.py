@@ -27,7 +27,7 @@ CLOUD_MODELS = [
 OPENAI_URL = "https://api.openai.com/v1"
 # OpenAI renames its models often, so once a key is saved the app also asks OpenAI which it has.
 OPENAI_MODELS = [
-    ("gpt-5.1", "GPT-5.1", "a reasoning model that has stayed available; newer ones are listed once your key is saved"),
+    ("gpt-5.1", "GPT-5.1", "a reasoning model that has stayed available"),
 ]
 # The services that may plan a film from the words. They never see a picture.
 PROVIDERS = {
