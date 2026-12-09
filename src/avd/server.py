@@ -27,6 +27,7 @@ from .project import CONFIG_NAME, Project, remember, slugify
 from .runlock import is_running
 
 STATIC = Path(__file__).parent / "static"
+mimetypes.add_type("image/webp", ".webp")  # preview frames; Windows' own table may not know it
 # Requests that do not change the project itself: saving, opening, choosing files, starting or watching jobs, exporting.
 QUIET_PATHS = ("/api/project/", "/api/pick", "/api/run", "/api/edit/render", "/api/edit/export", "/api/smart", "/api/highlights/export",
                "/api/projects", "/api/open")
@@ -1050,11 +1051,24 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         return {"models": llm.local_models(st), "current": st["planner_model"],
                 "provider": st.get("planner_provider") or "local",
                 # For each cloud service: its models, the one chosen, and whether a key is to hand (never the key itself).
-                # OpenAI is asked for its list only while it is the one chosen.
+                # A service is asked for its list only while it is the one chosen.
                 "clouds": {p: {"company": info["company"], "env": info["env"], "model": llm.cloud_model(st, p), "key": llm.key_status(p),
                                "models": llm.cloud_models(p) if p == st.get("planner_provider") else
                                [{"id": m, "name": n, "about": a} for m, n, a in info["models"]]}
                            for p, info in llm.PROVIDERS.items()}}
+
+    @app.post("/api/cloud/models")
+    def cloud_models_now(body: CloudKey):
+        """Ask Anthropic or OpenAI again, now, which models the key can use (only the key is sent)."""
+        if body.provider not in llm.PROVIDERS:
+            raise HTTPException(400, "Unknown service.")
+        try:
+            models = llm.cloud_models(body.provider, fresh=True)
+        except llm.LLMError as exc:
+            raise HTTPException(502, str(exc)) from None
+        st = proj().settings
+        return {"models": models, "model": llm.cloud_model(st, body.provider), "key": llm.key_status(body.provider),
+                "listed": len(models) - len(llm.PROVIDERS[body.provider]["models"])}
 
     @app.post("/api/cloud/key")
     def cloud_key(body: CloudKey):

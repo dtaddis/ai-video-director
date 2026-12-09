@@ -18,7 +18,41 @@ SKIP_SUFFIXES = {".log", ".lock", ".part"}
 RENDERED = {".mp4", ".mov", ".mkv", ".wav"}  # left out when in the output folder: they can be made again
 UNSAVED = ".unsaved"  # present in a working folder while it holds changes not yet in its .avdp file
 SKIP_NAMES = {"run.lock", "library.db-wal", "library.db-shm", "render.json", "direct.json", UNSAVED}
-STORED = {".jpg", ".jpeg", ".png", ".npz"}  # already compressed: store, do not squeeze again
+STORED = {".jpg", ".jpeg", ".png", ".webp", ".npz"}  # already compressed: store, do not squeeze again
+
+
+def shrink_previews(root: Path, con: sqlite3.Connection) -> int:
+    """Preview frames made before they were kept as WebP are converted, once: about half the
+    size, so project files are too. Returns how many were converted."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+    import numpy as np
+
+    from .visual import encode_thumb
+
+    rows = con.execute("SELECT id, path FROM thumbs WHERE path LIKE '%.jpg'").fetchall()
+
+    def convert(row):
+        src = root / row[1]
+        try:
+            img = cv2.imdecode(np.frombuffer(src.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        except OSError:
+            return None
+        ok, buf = encode_thumb(img) if img is not None else (False, None)
+        if not ok:
+            return None
+        new = Path(row[1]).with_suffix(".webp").as_posix()
+        (root / new).write_bytes(buf.tobytes())
+        return row[0], new, src
+
+    with ThreadPoolExecutor() as pool:  # OpenCV lets go of the GIL while it decodes and encodes
+        done = [r for r in pool.map(convert, rows) if r]
+    con.executemany("UPDATE thumbs SET path = ? WHERE id = ?", [(new, i) for i, new, _ in done])
+    con.commit()
+    for _, _, src in done:  # only once the library points at the new frames
+        src.unlink(missing_ok=True)
+    return len(done)
 
 
 def save(proj: Project, dest: Path | None = None) -> Path:
@@ -29,6 +63,7 @@ def save(proj: Project, dest: Path | None = None) -> Path:
     proj.save()
     if proj.db_path.exists():  # fold the write-ahead log into the database so the copy is complete
         con = sqlite3.connect(proj.db_path)
+        shrink_previews(proj.root, con)
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         con.close()
     dest.parent.mkdir(parents=True, exist_ok=True)

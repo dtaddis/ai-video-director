@@ -19,8 +19,18 @@ class FakeAnthropic:
     reply = "{}"
     stop = "end_turn"
 
-    def __init__(self, api_key=None, timeout=None):
+    listed = [("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5")]
+    refuse_key = False
+
+    def __init__(self, api_key=None, timeout=None, max_retries=None):
         self.api_key = api_key
+
+        def models_list():
+            if FakeAnthropic.refuse_key:
+                raise sys.modules["anthropic"].AuthenticationError("invalid x-api-key")
+            return [types.SimpleNamespace(id=i, display_name=n) for i, n in FakeAnthropic.listed]
+
+        self.models = types.SimpleNamespace(list=models_list)
         outer = self
 
         class Stream:
@@ -52,6 +62,8 @@ def claude(monkeypatch, tmp_path):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # this computer may have one: tests never reach OpenAI
     FakeAnthropic.sent = []
     FakeAnthropic.stop = "end_turn"
+    FakeAnthropic.refuse_key = False
+    llm._live.clear()
     return FakeAnthropic
 
 
@@ -229,3 +241,26 @@ def test_openai_models_listed_once_a_key_is_saved(film, openai):  # noqa: F811
     assert out["clouds"]["claude"]["key"] is None
     assert client.get("/api/smart").json()["planner_model"] == "gpt-6.1"
     assert "sk-openai-2" not in (proj.root / "project.json").read_text(encoding="utf-8")
+
+    # Query models asks again at once, past the ten minutes the list is otherwise kept.
+    openai.listed = ["gpt-7"]
+    r = client.post("/api/cloud/models", json={"provider": "openai"}).json()
+    assert [m["id"] for m in r["models"]] == ["gpt-5.1", "gpt-7"] and r["listed"] == 1 and r["model"] == "gpt-6.1"
+
+
+def test_query_claude_models(film, claude):  # noqa: F811
+    proj, con, first = film
+    client = TestClient(create_app(proj.root.parent, proj))
+    client.post("/api/settings", json={"planner_provider": "claude"})
+    out = client.get("/api/models").json()["clouds"]["claude"]
+    assert len(out["models"]) == 3  # no key to hand: nothing is asked until you say so
+    claude.refuse_key = True
+    r = client.post("/api/cloud/models", json={"provider": "claude"})
+    assert r.status_code == 502 and "did not accept the key" in r.json()["detail"]
+    claude.refuse_key = False
+    client.post("/api/cloud/key", json={"key": "sk-ant-1", "provider": "claude"})
+    r = client.post("/api/cloud/models", json={"provider": "claude"}).json()
+    ids = [m["id"] for m in r["models"]]
+    assert ids[:3] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] and ids[3:] == ["claude-haiku-5-5"]
+    assert r["models"][3]["name"] == "Claude Haiku 5.5" and r["listed"] == 1 and r["key"] == "saved"
+    assert client.post("/api/cloud/models", json={"provider": "nope"}).status_code == 400

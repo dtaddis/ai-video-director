@@ -68,34 +68,62 @@ def key_status(provider: str) -> str | None:
 _live: dict = {}
 
 
-def cloud_models(provider: str) -> list[dict]:
-    """The models offered for a provider, as [{id, name, about}]. For OpenAI, once a key is to
-    hand, the models its account can use are added (only the key is sent to ask)."""
-    offered = [{"id": m, "name": n, "about": a} for m, n, a in PROVIDERS[provider]["models"]]
-    if provider != "openai" or not key_status(provider):
+def cloud_models(provider: str, fresh: bool = False) -> list[dict]:
+    """The models offered for a provider, as [{id, name, about}]. Once a key is to hand, the
+    models the account can use are added (only the key is sent to ask). The answer is kept for
+    ten minutes; `fresh` asks again now and raises LLMError if the service cannot be asked."""
+    info = PROVIDERS[provider]
+    offered = [{"id": m, "name": n, "about": a} for m, n, a in info["models"]]
+    # Claude's SDK can also sign in through `ant auth login`, which leaves no key to see: try when asked.
+    if not fresh and not key_status(provider):
         return offered
     import time
 
-    key = cloud_key(provider) or os.environ.get("OPENAI_API_KEY")
-    seen = _live.get(key)
-    if not seen or time.time() - seen[0] > 600:
-        seen = (time.time(), _openai_models(key))
-        _live[key] = seen
+    key = cloud_key(provider) or os.environ.get(info["env"])
+    seen = _live.get((provider, key))
+    if fresh or not seen or time.time() - seen[0] > 600:
+        try:
+            listed = _anthropic_models(key) if provider == "claude" else _openai_models(key)
+        except Exception as exc:  # noqa: BLE001  (no package, no network, a bad key: offer the usual names)
+            if fresh:
+                raise LLMError(_why_not_listed(info["company"], exc)) from None
+            listed = []
+        seen = (time.time(), listed)
+        _live[(provider, key)] = seen
     known = {m["id"] for m in offered}
-    return offered + [{"id": m, "name": m, "about": "listed by OpenAI"} for m in seen[1] if m not in known]
+    return offered + [{"id": i, "name": n, "about": f"listed by {info['company']}"} for i, n in seen[1] if i not in known]
 
 
-def _openai_models(key: str) -> list[str]:
-    """Chat models this OpenAI account can use, newest-looking first; empty if OpenAI cannot be asked."""
-    try:
-        import openai
+def _why_not_listed(company: str, exc: Exception) -> str:
+    kind = type(exc).__name__
+    if isinstance(exc, ImportError):
+        return f"The {company} package is not installed."
+    if kind in ("AuthenticationError", "PermissionDeniedError"):
+        return f"{company} did not accept the key."
+    if kind in ("APIConnectionError", "APITimeoutError"):
+        return f"Could not reach {company}. Check the internet connection."
+    if kind == "AnthropicError" or "credentials" in str(exc).lower() or "api_key" in str(exc).lower():
+        return f"No {company} key to ask with. Paste one and save it first."
+    return f"Could not ask {company} for its models ({kind})."
 
-        ids = [m.id for m in openai.OpenAI(api_key=key, timeout=8, max_retries=0).models.list()]
-    except Exception:  # noqa: BLE001  (no package, no network, a bad key: just offer the usual names)
-        return []
-    skip = ("audio", "realtime", "tts", "transcribe", "image", "embedding", "search", "instruct", "moderation", "codex", "-mini-", "nano")
+
+def _anthropic_models(key: str | None) -> list[tuple[str, str]]:
+    """The Claude models this account can use, as (id, name), newest first (the order Anthropic gives)."""
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=key, timeout=8, max_retries=0) if key else anthropic.Anthropic(timeout=8, max_retries=0)
+    return [(m.id, getattr(m, "display_name", None) or m.id) for m in client.models.list()]
+
+
+def _openai_models(key: str | None) -> list[tuple[str, str]]:
+    """Chat models this OpenAI account can use, newest-looking first, as (id, name)."""
+    import openai
+
+    client = openai.OpenAI(api_key=key, timeout=8, max_retries=0) if key else openai.OpenAI(timeout=8, max_retries=0)
+    ids = [m.id for m in client.models.list()]
+    skip =("audio", "realtime", "tts", "transcribe", "image", "embedding", "search", "instruct", "moderation", "codex", "-mini-", "nano")
     ids = [i for i in ids if re.match(r"^(gpt-\d|o\d)", i) and not any(s in i for s in skip) and not re.search(r"-\d{4}-\d{2}-\d{2}$", i)]
-    return sorted(ids, key=lambda i: [int(n) for n in re.findall(r"\d+", i)][:2], reverse=True)
+    return [(i, i) for i in sorted(ids, key=lambda i: [int(n) for n in re.findall(r"\d+", i)][:2], reverse=True)]
 
 
 def save_cloud_key(key: str | None, provider: str = "claude") -> None:

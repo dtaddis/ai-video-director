@@ -81,6 +81,8 @@ def test_requests_carry_frames_names_and_speech(film):  # noqa: F811
     photo = con.execute("SELECT * FROM media WHERE kind = 'photo' LIMIT 1").fetchone()
     pj = understand.jobs_for(con, proj.root, photo)
     assert len(pj) == 1 and len(pj[0]["images"]) == 1 and pj[0]["schema"] is understand.PHOTO_SCHEMA
+    assert plain[8:12] == b"WEBP"  # preview frames are kept small as WebP...
+    assert all(img[:3] == b"\xff\xd8\xff" for img in jobs[0]["images"] + pj[0]["images"])  # ...and the model is sent JPEG
 
 
 def test_describe_stage_stores_and_resumes(film, monkeypatch):  # noqa: F811

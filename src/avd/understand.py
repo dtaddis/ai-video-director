@@ -71,8 +71,9 @@ def labelled_frame(root: Path, thumb: str, faces: list[sqlite3.Row]) -> bytes:
     """A preview frame as JPEG bytes, with each named person's name drawn by their face."""
     data = (root / thumb).read_bytes()
     named = [f for f in faces if f["name"]]
-    if not named:
+    if not named and data[:3] == b"\xff\xd8\xff":
         return data
+    # Preview frames are kept as WebP; the model is always sent a JPEG, which every vision model reads.
     import cv2
 
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)

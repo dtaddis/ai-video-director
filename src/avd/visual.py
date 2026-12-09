@@ -51,13 +51,20 @@ def _sharpness(gray: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _save_thumb(img: np.ndarray, root: Path, media_id: int, t: float) -> str:
+THUMB_QUALITY = 70  # WebP: about half the size of the JPEG at quality 82 these frames used to be, and as clear
+
+
+def encode_thumb(img: np.ndarray) -> tuple[bool, np.ndarray]:
     import cv2
 
-    rel = Path("cache") / "thumbs" / str(media_id) / f"{int(round(t * 1000)):08d}.jpg"
+    return cv2.imencode(".webp", img, [cv2.IMWRITE_WEBP_QUALITY, THUMB_QUALITY])
+
+
+def _save_thumb(img: np.ndarray, root: Path, media_id: int, t: float) -> str:
+    rel = Path("cache") / "thumbs" / str(media_id) / f"{int(round(t * 1000)):08d}.webp"
     out = root / rel
     out.parent.mkdir(parents=True, exist_ok=True)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    ok, buf = encode_thumb(img)
     if ok:
         out.write_bytes(buf.tobytes())  # imwrite cannot handle non-ASCII paths on Windows
     return rel.as_posix()

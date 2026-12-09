@@ -1300,27 +1300,52 @@ function plannerPicker(set, save) {
       onchange: e => save({ openai_model: e.target.value }).catch(err => toast(err.message)) });
   const options = h('datalist', { id: 'openai-models' });
   const about = h('div', { class: 'dim small', style: 'margin-top:4px' }, '');
-  const fill = m => {
-    const cl = m.clouds[provider];
-    env = cl.env;
+  const fill = cl => {
+    if (cl.env) env = cl.env;
+    const extra = cl.models.filter(x => x.about.startsWith('listed by')).length;
     if (provider === 'claude') {
-      modelField.replaceChildren(...cl.models.map(x => h('option', { value: x.id, selected: x.id === cl.model }, `${x.name}: ${x.about}`)));
+      const models = cl.models.some(x => x.id === cl.model) ? cl.models : [{ id: cl.model, name: cl.model, about: 'chosen earlier' }, ...cl.models];
+      modelField.replaceChildren(...models.map(x => h('option', { value: x.id, selected: x.id === cl.model }, `${x.name}: ${x.about}`)));
+      about.textContent = extra ? `${extra} more listed by Anthropic for your key.` : 'Save a key, then Query models to list every Claude model your key can use.';
     } else {
       options.replaceChildren(...cl.models.map(x => h('option', { value: x.id }, x.about)));
-      about.textContent = cl.models.length > 1
-        ? `${cl.models.length - 1} more listed by OpenAI for your account. Choose one, or type any model name.`
-        : 'Type any OpenAI model name, or save a key to list the ones your account can use.';
+      about.textContent = extra
+        ? `${extra} more listed by OpenAI for your account. Choose one, or type any model name.`
+        : 'Type any OpenAI model name, or save a key and Query models to list the ones your account can use.';
     }
     showKey(cl.key);
   };
-  const refresh = () => api('/api/models').then(fill).catch(() => {});
+  const refresh = () => api('/api/models').then(m => fill(m.clouds[provider])).catch(() => {});
   refresh();
+  // Ask the service again now (the list is otherwise kept for ten minutes), and say why if it cannot be asked.
+  const queryBtn = h('button', { type: 'button', title: `Ask ${c.company} which models your key can use` }, 'Query models');
+  const query = async (quiet = false) => {
+    queryBtn.disabled = true;
+    queryBtn.textContent = 'Asking…';
+    try {
+      const cl = await api('/api/cloud/models', { provider });
+      fill(cl);
+      if (!quiet) toast(cl.listed ? `${c.company} lists ${cl.listed} more model${cl.listed === 1 ? '' : 's'} for your key.` : `${c.company} lists no models beyond the usual ones.`);
+    } catch (err) {
+      about.textContent = err.message;
+      if (!quiet) toast(err.message);
+    } finally {
+      queryBtn.disabled = false;
+      queryBtn.textContent = 'Query models';
+    }
+  };
+  queryBtn.onclick = () => query();
   const keyCall = async key => {
-    try { await api('/api/cloud/key', { key, provider }); keyIn.value = ''; refresh(); } catch (err) { toast(err.message); }
+    try {
+      await api('/api/cloud/key', { key, provider });
+      keyIn.value = '';
+      if (key) await query(true); else refresh();  // a new key: list what it can use straight away
+    } catch (err) { toast(err.message); }
   };
   more.append(
-    h('label', { class: 'field', style: 'margin:6px 0 0' }, `${c.name} model`, modelField, options),
-    provider === 'openai' ? about : '',
+    h('label', { class: 'field', style: 'margin:6px 0 0' }, `${c.name} model`,
+      h('div', { class: 'toolbar', style: 'margin:0' }, modelField, queryBtn), options),
+    about,
     h('div', { class: 'toolbar', style: 'margin:8px 0 0' }, keyIn,
       h('button', { onclick: () => keyCall(keyIn.value) }, 'Save key'),
       h('button', { onclick: () => keyCall(null) }, 'Forget key')),

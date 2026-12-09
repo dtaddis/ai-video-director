@@ -153,13 +153,25 @@ def test_project_file_round_trip(film, tmp_path):  # noqa: F811
     (proj.root / "output" / "film.mp4").write_bytes(b"a rendered film")
     n_media = con.execute("SELECT COUNT(*) FROM media").fetchone()[0]
     n_items = con.execute("SELECT COUNT(*) FROM edit_items").fetchone()[0]
+    # A preview frame from before they were kept as WebP is converted when the project is saved.
+    import cv2
+    import numpy as np
+
+    old_id, old_path = con.execute("SELECT id, path FROM thumbs LIMIT 1").fetchone()
+    old = (proj.root / old_path).with_suffix(".jpg")
+    old.write_bytes(cv2.imencode(".jpg", np.full((36, 64, 3), 120, np.uint8))[1].tobytes())
+    (proj.root / old_path).unlink()
+    con.execute("UPDATE thumbs SET path = ? WHERE id = ?", (old.relative_to(proj.root).as_posix(), old_id))
+    con.commit()
     con.close()
 
     saved = archive.save(proj, tmp_path / "My Film")
+    assert not old.exists() and (proj.root / old_path).read_bytes()[8:12] == b"WEBP"
     assert saved.name == "My Film.avdp" and archive.describe(saved)["name"] == "Test Film"
     with zipfile.ZipFile(saved) as z:
         names = z.namelist()
     assert "project.json" in names and "library.db" in names and any(n.startswith("cache/thumbs/") for n in names)
+    assert not any(n.startswith("cache/thumbs/") and n.endswith(".jpg") for n in names)
     assert not any(n.endswith(".mp4") for n in names)  # renders are left out: they can be made again
 
     elsewhere = tmp_path / "another computer"

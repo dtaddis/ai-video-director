@@ -48,7 +48,7 @@ def test_state_and_library(client):
     assert sorted(lib["folders"]) == ["source", "source/July trip"]
     video = next(i for i in lib["items"] if i["k"] == "v")
     assert video["n"] == 3 and video["d"] == 6.0 and video["th"].startswith("cache/thumbs/")
-    assert client.get(f"/{video['th']}").headers["content-type"] == "image/jpeg"
+    assert client.get(f"/{video['th']}").headers["content-type"] == "image/webp"
     assert [i["t"][:10] for i in lib["items"]] == ["2026-07-04", "2026-07-04", "2026-07-04", "2026-08-24"]
 
 
