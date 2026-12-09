@@ -242,9 +242,7 @@ function renderLibrary() {
   if (!S.project) return show('setup');
   if (!S.items.length) {
     view.append(emptyState('Nothing in the library yet', S.project.sources.length
-      ? 'Scan the footage on the Scan tab: what it finds appears here as it goes.' : 'Add your folders on the Project tab, then scan them on the Scan tab.',
-      S.project.sources.length ? h('button', { class: 'primary', onclick: () => show('scan') }, 'Open the Scan tab')
-        : h('button', { class: 'primary', onclick: () => show('setup') }, 'Open the Project tab')));
+      ? 'Scan the footage on the Scan tab: what it finds appears here as it goes.' : 'Add your folders on the Project tab, then scan them on the Scan tab.'));
     return;
   }
   let searchTimer;
@@ -925,7 +923,7 @@ async function renderPhotos() {
   if (unwatched > 50) {  // without the vision model's opinion, photos are ranked on sharpness, exposure and faces alone
     page.querySelector('.hint').after(h('p', { class: 'dim small' },
       `${num(unwatched)} photos have not been watched by the vision model yet, so they are ranked on sharpness, exposure and faces alone. `,
-      'A Standard scan watches every photo and ranks them better. ', h('a', { class: 'link', onclick: () => show('scan') }, 'Open the Scan tab')));
+      'A Standard scan, on the Scan tab, watches every photo and ranks them better.'));
   }
   count();
 }
@@ -1154,10 +1152,7 @@ function renderSetup() {
       addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music'),
       level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
       level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
-      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')),
-    S.project.sources.length ? h('div', { class: 'card' }, h('h2', {}, 'Next: scan the footage'),
-      h('p', { class: 'dim small', style: 'margin-top:0' }, 'The Scan tab goes through every photo and video on this computer, finding the people, what is said and the moments worth showing.'),
-      h('button', { class: 'primary', onclick: () => show('scan') }, 'Open the Scan tab')) : '');
+      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')));
   // Dropping folders and audio files. A web page is told a dropped item's name and contents but not where
   // it lives, so music is copied into the project and a folder is looked for near the ones already added.
   const dropzone = (id, handle) => {
@@ -1235,6 +1230,10 @@ function renderScan() {
   if (!S.project) return show('setup');
   const page = h('div', { class: 'page' });
   view.append(page);
+  if (!S.project.sources.length) {
+    page.append(h('h2', {}, 'Scan'), emptyState('Nothing to scan yet', 'Add the folders with your photos and videos on the Project tab, and they can be scanned here.'));
+    return;
+  }
   page.append(h('h2', {}, 'Scan'),
     h('p', { class: 'hint' }, 'The scan goes through every photo and video, all on this computer: when each was taken and how good it looks, whose faces are in it, ',
       'what is said and by whom, what the vision model sees happening, and the moments worth a close look. Nothing leaves this computer. ',
@@ -1286,9 +1285,7 @@ function drawScan() {
         : r.stopped ? h('div', { class: 'small dim' }, r.message) : '',
       (r.notes || []).length ? h('details', { style: 'margin-top:8px', open: !!(wasOpen || r.error || r.stopped) },
         h('summary', { class: 'dim' }, `What ${r.done ? 'the last scan' : 'it'} found (${r.notes.length} notes)`), feed(r.notes)) : '',
-      s.visual_done && !p.running ? h('div', { class: 'toolbar', style: 'margin:12px 0 0' },
-        h('button', { onclick: () => show('film') }, 'Next: direct the film'),
-        h('span', { class: 'dim small' }, 'On the Film tab.')) : '');
+      s.visual_done && !p.running ? h('p', { class: 'dim small', style: 'margin:12px 0 0' }, 'Next: direct the film, on the Film tab.') : '');
   }
   drawFound();
 }
@@ -1639,10 +1636,9 @@ function drawSmart(r) {
     return;
   }
   const sc = r.scan || {};
-  const toScan = h('button', { onclick: () => show('scan') }, 'Open the Scan tab');
-  const scanNote = sc.running ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'The scan is running. Direct once it has finished, so it can use everything the scan finds. ', toScan)
-    : sc.never ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'Nothing has been scanned yet. Direct decides from what the scan finds, so scan first. ', toScan)
-    : sc.files_left ? h('div', { class: 'small dim', style: 'margin:0 0 8px' }, `${num(sc.files_left)} scanning steps are still to do; Direct leaves those files out until they are scanned. `, toScan)
+  const scanNote = sc.running ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'The scan is running. Direct once it has finished, so it can use everything the scan finds.')
+    : sc.never ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'Nothing has been scanned yet. Direct decides from what the scan finds, so scan first, on the Scan tab.')
+    : sc.files_left ? h('div', { class: 'small dim', style: 'margin:0 0 8px' }, `${num(sc.files_left)} scanning steps are still to do on the Scan tab; Direct leaves those files out until they are scanned.`)
     : '';
   const sum = r.summary;
   box.replaceChildren(scanNote,

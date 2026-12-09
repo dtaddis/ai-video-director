@@ -1378,5 +1378,16 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             raise HTTPException(404)
         return FileResponse(target)
 
-    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    app.mount("/", NoCacheStatic(directory=STATIC, html=True), name="static")
     return app
+
+
+class NoCacheStatic(StaticFiles):
+    """The app's own page, script and styles: the browser checks for a newer copy every time
+    (cheap, as an unchanged file is not sent again), so after an update the page and its
+    script always match. Without this a browser may keep an old page for days."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp

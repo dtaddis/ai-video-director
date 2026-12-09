@@ -39,6 +39,14 @@ def client(tmp_path: Path):
     return TestClient(create_app(tmp_path, proj))
 
 
+def test_the_page_is_never_kept_stale(client):
+    """After an update the page and its script must match: the browser checks for a newer copy each time."""
+    for path in ("/", "/app.js", "/index.html"):
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+    assert client.get("/", headers={"if-none-match": client.get("/").headers["etag"]}).status_code == 304  # unchanged: not sent again
+
+
 def test_state_and_library(client):
     state = client.get("/api/state").json()
     assert state["project"]["name"] == "Test" and state["project"]["running"] is False
