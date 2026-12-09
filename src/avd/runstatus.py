@@ -29,10 +29,26 @@ class Status:
         return [{"key": key, "label": label, "state": "done" if all_done or key in self.done else "now" if key == self.stage else "todo"}
                 for key, label, _ in self.stages]
 
-    def _dump(self, data: dict) -> None:
+    def _dump(self, data: dict, final: bool = False) -> None:
+        """Write the whole file at once, so the app never reads half of it. On Windows the swap is
+        refused while something has the file open (the app reading it, a virus scanner), so try
+        again for a moment. Progress is never worth stopping the run for: if it still cannot be
+        written, the next update will try again. The last word (done, or why it stopped) must
+        get through, so as a last resort it is written in place."""
+        text = json.dumps({**self.fixed, **data})
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps({**self.fixed, **data}), encoding="utf-8")
-        tmp.replace(self.path)  # the app never reads half a file
+        for attempt in range(40 if final else 10):
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(self.path)
+                return
+            except OSError:
+                time.sleep(0.05)
+        if final:
+            try:
+                self.path.write_text(text, encoding="utf-8")
+            except OSError:
+                pass
 
     def write(self, part: float, message: str, **extra) -> None:
         """Where we are, what has been decided, and how long this step has left."""
@@ -85,10 +101,10 @@ class Status:
 
     def fail(self, exc: BaseException) -> None:
         self._dump({"fraction": 0.0, "message": f"{type(exc).__name__}: {exc}", "error": True, "running": False,
-                    "stage": self.stage, "stages": self._stages(), "notes": self.notes[-120:]})
+                    "stage": self.stage, "stages": self._stages(), "notes": self.notes[-120:]}, final=True)
 
     def finish(self, **summary) -> None:
         if self.stage not in self.done:
             self.done.append(self.stage)
         self._dump({"fraction": 1.0, "message": "Done", "done": True, "running": False, "elapsed": time.time() - self.started,
-                    "finished": time.time(), "stages": self._stages(all_done=True), "notes": self.notes[-120:], "summary": summary})
+                    "finished": time.time(), "stages": self._stages(all_done=True), "notes": self.notes[-120:], "summary": summary}, final=True)

@@ -9,6 +9,26 @@ from avd import cli, director, llm, moments, pipeline, voices
 from test_film import film  # noqa: F401  (fixture)
 
 
+def test_progress_never_stops_a_run_while_the_app_reads_it(tmp_path):
+    """On Windows a file cannot be swapped while the app has it open to read the progress:
+    the run carries on, and the last word still gets through once the file is free."""
+    import threading
+    import time
+
+    from avd.runstatus import Status
+
+    st = Status(tmp_path / "scan.json", [("a", "A", 0.5), ("b", "B", 0.5)])
+    st.enter("a")
+    held = open(tmp_path / "scan.json", encoding="utf-8")  # as the app does, for a moment
+    for k in range(3):
+        st.note(f"found {k}")  # would raise PermissionError on Windows before
+    threading.Timer(0.3, held.close).start()
+    st.finish(found=3)
+    time.sleep(0.4)
+    got = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert got["done"] and got["summary"] == {"found": 3} and got["notes"] == ["found 0", "found 1", "found 2"]
+
+
 def _stand_ins(monkeypatch, looked):
     """The heavy models (speech, vision, sounds, voices) are stood in for: their own tests cover them."""
     monkeypatch.setattr(pipeline, "run_speech", lambda *a, **k: {"processed": 4, "failed": 0, "segments": 9})
