@@ -14,9 +14,70 @@ from .ingest import Track, _plain
 from .project import Project
 
 
+# How thoroughly the footage is gone through, on this computer, before the film is directed.
+#   quick: videos sampled at their keyframes; the vision model watches the most promising clip of
+#          each event and looks closely at the best moment of the best clips; the director reads
+#          the most promising events.
+#   standard: sampled the same way, but every clip and photo is watched, the most promising
+#          few clips of each event get a full close look, and the director reads every event.
+#   deep: every video analysed frame by frame, everything watched, every video looked at closely.
+LEVELS = ("quick", "standard", "deep")
+
+
+def level(settings: dict) -> str:
+    chosen = settings.get("scan_level")
+    if chosen in LEVELS:
+        return chosen
+    return "deep" if settings.get("deep_scan") else "quick"  # projects from before there were levels
+
+
 def quick(settings: dict) -> bool:
-    """A quick scan unless a deep one was asked for: a rough cut in about half an hour."""
-    return not settings.get("deep_scan")
+    """Videos are sampled at their keyframes, not analysed frame by frame, unless the scan is deep."""
+    return level(settings) != "deep"
+
+
+# Rough costs on a typical graphics card, in seconds, from timing real family libraries.
+SAMPLED_PER_VIDEO = 0.8  # pictures sampled at keyframes, several videos at once
+FULL_PER_VIDEO_SECOND = 0.11  # pictures frame by frame, per second of video
+PER_PHOTO = 0.05
+SPEECH_PER_RECORDING = 1.0  # transcribed alongside the pictures
+WATCH_PER_ITEM = 1.5  # the vision model watching one clip or photo
+LOOK_FULL_PER_CLIP = 20.0  # a close look at every moment worth it in one clip
+LOOK_QUICK_PER_CLIP = 5.0  # the strongest moment only
+QUICK_WATCH, QUICK_LOOKS = 300, 30  # how much a quick scan watches and looks at, at most
+STANDARD_LOOKS_PER_EVENT, STANDARD_LOOKS = 3, 150
+
+
+def estimates(con: sqlite3.Connection) -> dict[str, dict[str, float]]:
+    """For each level, roughly how many seconds of work are left, step by step, for the files
+    found so far. What is done already is remembered, so a level part-way through costs less."""
+    from .moments import LOOK_STAGE
+
+    one = lambda sql, *a: con.execute(sql, a).fetchone()[0] or 0  # noqa: E731
+    new = db.pending(con, "visual")
+    new_videos = [r for r in new if r["kind"] == "video"]
+    new_photos = len(new) - len(new_videos)
+    new_seconds = sum(r["duration"] or 0 for r in new_videos)
+    sampled_seconds = one("SELECT SUM(m.duration) FROM media m JOIN visual v ON v.media_id = m.id WHERE v.detail = 'quick'")
+    speech = len(db.pending(con, "speech", "kind = 'video' AND has_audio = 1"))
+    videos = one(f"SELECT COUNT(*) FROM media WHERE kind = 'video' AND {db.ACTIVE}")
+    items = one(f"SELECT COUNT(*) FROM media WHERE {db.ACTIVE}")
+    events = one("SELECT COUNT(*) FROM events") or (items // 20 + 1 if items else 0)  # before grouping: a guess
+    described = one("SELECT COUNT(*) FROM done WHERE stage = 'describe'")
+    looked_full = one("SELECT COUNT(*) FROM done WHERE stage = ?", LOOK_STAGE)
+    looked_any = one("SELECT COUNT(DISTINCT media_id) FROM done WHERE stage IN (?, ?)", LOOK_STAGE, LOOK_STAGE + "q")
+    to_watch = max(0, items - described)
+    speech_time = speech * SPEECH_PER_RECORDING
+    sampled = max(len(new_videos) * SAMPLED_PER_VIDEO + new_photos * PER_PHOTO, speech_time)  # side by side
+    full = max((new_seconds + sampled_seconds) * FULL_PER_VIDEO_SECOND + new_photos * PER_PHOTO, speech_time)
+    return {
+        # A quick scan watches one item of each event and looks at one clip of each: never more than a standard one.
+        "quick": {"pictures": sampled, "watch": max(0, min(QUICK_WATCH, events, items) - described) * WATCH_PER_ITEM,
+                  "look": max(0, min(QUICK_LOOKS, events, videos) - looked_any) * LOOK_QUICK_PER_CLIP},
+        "standard": {"pictures": sampled, "watch": to_watch * WATCH_PER_ITEM,
+                     "look": max(0, min(STANDARD_LOOKS, STANDARD_LOOKS_PER_EVENT * events, videos) - looked_full) * LOOK_FULL_PER_CLIP},
+        "deep": {"pictures": full, "watch": to_watch * WATCH_PER_ITEM, "look": max(0, videos - looked_full) * LOOK_FULL_PER_CLIP},
+    }
 
 
 def run_visual(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None, faces: bool = True) -> dict:
@@ -299,6 +360,6 @@ def summary(con: sqlite3.Connection) -> dict:
         "faces": one("SELECT COUNT(*) FROM faces"),
         "people": one("SELECT COUNT(*) FROM people"),
         "events": one("SELECT COUNT(*) FROM events"),
-        "looked": con.execute("SELECT COUNT(*) FROM done WHERE stage = ?", (LOOK_STAGE,)).fetchone()[0],
+        "looked": con.execute("SELECT COUNT(DISTINCT media_id) FROM done WHERE stage IN (?, ?)", (LOOK_STAGE, LOOK_STAGE + "q")).fetchone()[0],
         "quick_seconds": one("SELECT COALESCE(SUM(m.duration), 0) FROM media m JOIN visual v ON v.media_id = m.id WHERE v.detail = 'quick'") or 0,
     }

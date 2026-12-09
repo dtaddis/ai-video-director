@@ -122,6 +122,9 @@ def test_the_key_stays_out_of_the_project(film, claude, tmp_path):  # noqa: F811
     assert client.post("/api/settings", json={"planner_provider": "elsewhere"}).status_code == 400
     assert client.post("/api/settings", json={"planner_provider": "claude", "cloud_model": "claude-sonnet-5-5"}).status_code == 200
     assert client.get("/api/smart").json()["planner_model"] == "claude-sonnet-5-5"
+    # A model Anthropic listed for the key, beyond the three described, can be chosen too.
+    assert client.post("/api/settings", json={"cloud_model": "claude-haiku-5-5"}).status_code == 200
+    assert client.post("/api/settings", json={"cloud_model": "claude; rm"}).status_code == 400
     assert client.post("/api/cloud/key", json={"key": None}).json() == {"key": None}
 
 

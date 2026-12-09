@@ -168,7 +168,7 @@ class Settings(BaseModel):
     crossfades: str | None = None
     telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
     story_share: float | None = None  # in a story, the share of the film that is people speaking
-    deep_scan: bool | None = None  # a close look at every clip worth showing, not only the most promising
+    scan_level: str | None = None  # 'quick' | 'standard' | 'deep': how thoroughly the Scan tab goes through the footage
     planner_model: str | None = None
     planner_provider: str | None = None  # 'local' | 'claude' | 'openai'
     cloud_model: str | None = None
@@ -323,7 +323,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def busy() -> list[str]:
         """What is still working in the background, in plain words."""
         out = []
-        for key, what in (("run", "analysis"), ("direct", "Direct"), ("render", "a render")):
+        for key, what in (("run", "the scan"), ("direct", "Direct"), ("render", "a render")):
             run = state.get(key)
             if run is not None and run.poll() is None:
                 out.append(what)
@@ -351,7 +351,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def save_project(body: ProjectFile):
         """Pack the open project into a single .avdp file."""
         if running():
-            raise HTTPException(409, "Wait for the analysis to finish before saving.")
+            raise HTTPException(409, "Wait for the scan or Direct to finish before saving.")
         p = proj()
         target = body.path.strip().strip('"') if body.path else p.settings.get("file")
         if target:
@@ -515,19 +515,52 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             raise HTTPException(500, "The file chooser could not be opened. Paste the path instead.")
         return {"paths": [line for line in done.stdout.splitlines() if line.strip()]}
 
-    # ---------------------------------------------------------------- running analysis
+    # ---------------------------------------------------------------- scanning
+
+    def run_status(key: str, name: str) -> dict:
+        """How a scan or Direct is getting on, from the file it writes as it goes."""
+        p = proj()
+        run = state.get(key)
+        info = {"fraction": 0.0, "message": ""}
+        status = p.root / "output" / f"{name}.json"
+        if status.exists():
+            try:
+                info = json.loads(status.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        # Running if this app started it, or if it was started from a terminal (it holds the project's lock).
+        active = (run is not None and run.poll() is None) or (bool(info.get("running")) and is_running(p.root))
+        if not active and info.get("running"):
+            info = {**info, "running": False, "stopped": True,
+                    "message": "Stopped. Press the button to carry on from where it left off."}
+        info["running"] = active
+        return info
+
+    def other_run(key: str) -> str | None:
+        """What else is working on the project, if anything: a scan and Direct never run together."""
+        other, what = ("direct", "Direct") if key == "run" else ("run", "the scan")
+        run = state.get(other)
+        if (run is not None and run.poll() is None) or is_running(proj().root):
+            return f"Wait for {what} to finish first." if run is not None and run.poll() is None else "Something else is working on this project."
+        return None
 
     @app.post("/api/run")
     def run(body: RunAction):
+        """Start or stop a scan of the footage, at the project's level."""
         p = proj()
         if body.action == "start":
-            if running():
-                raise HTTPException(409, "Analysis is already running.")
+            if state["run"] is not None and state["run"].poll() is None:
+                raise HTTPException(409, "The scan is already running.")
+            if why := other_run("run"):
+                raise HTTPException(409, why)
             if not p.sources:
-                raise HTTPException(400, "Add at least one folder first.")
+                raise HTTPException(400, "Add at least one folder first, on the Project tab.")
+            (p.root / "output").mkdir(parents=True, exist_ok=True)
+            (p.root / "output" / "scan.json").write_text(json.dumps({"fraction": 0.0, "message": "Starting", "running": True,
+                                                                     "level": pipeline.level(p.settings)}), encoding="utf-8")
             log = open(p.root / "run.log", "w", encoding="utf-8")
             state["run"] = subprocess.Popen(
-                [sys.executable, "-m", "avd", "go", "--no-open", "--project", str(p.root)],
+                [sys.executable, "-m", "avd", "scan", "--project", str(p.root)],
                 stdout=log, stderr=subprocess.STDOUT, cwd=str(workspace),
             )
         elif body.action == "stop":
@@ -539,17 +572,15 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
     @app.get("/api/progress")
     def progress():
+        """The scan: how far it has got, what it has found, and how long each level would take from here."""
         p = proj()
         c = con()
         s = pipeline.summary(c)
+        est = {lvl: round(sum(parts.values())) for lvl, parts in pipeline.estimates(c).items()}
         c.close()
-        tail = ""
-        log = p.root / "run.log"
-        if log.exists():
-            with open(log, "rb") as f:
-                f.seek(max(0, log.stat().st_size - 1500))
-                tail = f.read().decode("utf-8", "replace").replace("\r", "\n")
-        return {"running": running(), "summary": s, "log": tail.splitlines()[-8:]}
+        scan = run_status("run", "scan")
+        return {"running": running(), "scanning": scan["running"], "summary": s, "scan": scan, "estimates": est,
+                "level": pipeline.level(p.settings)}
 
     # ---------------------------------------------------------------- library
 
@@ -1155,11 +1186,12 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         allowed = {"resolution": render.RESOLUTIONS, "aspect": render.ASPECTS, "quality": render.QUALITIES, "codec": render.CODECS,
                    "highlights_period": ("day", "week", "month", "year"), "frame_rate": (24, 25, 30, 50, 60),
                    "crossfades": ("never", "sometimes", "often"), "telling": ("highlights", "story"), "planner_provider": ("local", *llm.PROVIDERS),
-                   "cloud_model": tuple(m for m, *_ in llm.CLOUD_MODELS)}
-        if "openai_model" in changed:
-            changed["openai_model"] = (changed["openai_model"] or "").strip()
-            if not llm.MODEL_NAME.match(changed["openai_model"]):
-                raise HTTPException(400, "That is not a model name.")
+                   "scan_level": pipeline.LEVELS}
+        for key in ("openai_model", "cloud_model"):  # any name the service lists for your key, or that you type
+            if key in changed:
+                changed[key] = (changed[key] or "").strip()
+                if not llm.MODEL_NAME.match(changed[key]):
+                    raise HTTPException(400, "That is not a model name.")
         if "planner_model" in changed and not (0 < len((changed["planner_model"] or "").strip()) <= 100):
             raise HTTPException(400, "Choose a planning model.")
         limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
@@ -1202,22 +1234,15 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
     def smart_status() -> dict:
         p = proj()
-        run = state.get("direct")
-        info = {"fraction": 0.0, "message": ""}
-        status = p.root / "output" / "direct.json"
-        if status.exists():
-            try:
-                info = json.loads(status.read_text(encoding="utf-8"))
-            except ValueError:
-                pass
-        # Running if this app started it, or if it was started from a terminal (it holds the project's lock).
-        active = (run is not None and run.poll() is None) or (bool(info.get("running")) and is_running(p.root))
-        if not active and info.get("running"):
-            info = {"fraction": info.get("fraction", 0.0), "message": "Stopped. Press the button to carry on from where it left off."}
-        info["running"] = active
+        info = run_status("direct", "direct")
         c = con()
         s = pipeline.summary(c)
-        info.update(described=s["described"], describe_pending=s["describe_pending"],
+        scan = run_status("run", "scan")
+        info.update(scan={"running": scan["running"], "done": bool(scan.get("done")), "level": scan.get("level"),
+                          "never": s["visual_done"] == 0 or s["events"] == 0,
+                          "files_left": s["visual_pending"] + s["speech_pending"]},
+                    level=pipeline.level(p.settings), looked=s["looked"], people=s["people"],
+                    described=s["described"], describe_pending=s["describe_pending"],
                     events=c.execute("SELECT COUNT(*) FROM events_ai").fetchone()[0],
                     voices=c.execute("SELECT COUNT(*) FROM voices").fetchone()[0],
                     vision_model=p.settings["vision_model"],
@@ -1237,6 +1262,13 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         if body.action == "start":
             if run is not None and run.poll() is None:
                 raise HTTPException(409, "It is already running.")
+            if why := other_run("direct"):
+                raise HTTPException(409, why)
+            c = con()
+            s = pipeline.summary(c)
+            c.close()
+            if not s["visual_done"] or not s["events"]:
+                raise HTTPException(400, "Scan the footage first, on the Scan tab: Direct decides from what the scan found.")
             (p.root / "output").mkdir(parents=True, exist_ok=True)
             (p.root / "output" / "direct.json").write_text(json.dumps({"fraction": 0.0, "message": "Starting", "running": True}), encoding="utf-8")
             log = open(p.root / "output" / "direct.log", "w", encoding="utf-8")

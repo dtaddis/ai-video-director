@@ -29,11 +29,13 @@ EVENT_SCHEMA = llm.obj(
     summary={"type": "string"},
     category={"type": "string", "enum": CATEGORIES},
     importance={"type": "integer", "minimum": 1, "maximum": 5},
+    why={"type": "string"},
     ratings={"type": "array", "items": llm.obj(id={"type": "string"}, rating={"type": "integer", "minimum": 1, "maximum": 5})},
 )
 YEAR_SCHEMA = llm.obj(
     story={"type": "string"},
     headline={"type": "array", "items": {"type": "integer"}},
+    reasons={"type": "array", "items": llm.obj(id={"type": "integer"}, why={"type": "string"})},
     leave_out={"type": "array", "items": {"type": "integer"}},
 )
 # An event's share of the film by the place the director gave it.
@@ -54,6 +56,7 @@ Reply with:
   3 = an ordinary day with real character: something funny, sweet or new.
   2 = routine: a pleasant but unremarkable outing, meal or bit of play.
   1 = nothing worth showing: errands, objects, screens, accidental or empty recordings.
+- why: one short sentence, at most 15 words, on why it gets that importance.
 - ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion (the first rip of the wrapping paper and the face that follows). Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating."""
 
 YEAR_SYSTEM = """You are planning a family's film of the year, about {minutes:.0f} minutes long.
@@ -63,6 +66,7 @@ Below is every event of the year, one per line, in date order: id | date | title
 Reply with:
 - story: two or three sentences describing the arc of this family's year as the film should tell it. Mention only things that appear in the list; do not invent scenes.
 - headline: the ids of the {n_head} or so events that define this year. They get the most screen time. Prefer real occasions (birthdays, Christmas, holidays away, performances, ceremonies, achievements) and spread them across the year rather than choosing several from the same week.
+- reasons: for each headline event, its id and why it defines the year, in at most 12 words.
 - leave_out: the ids of events that should not appear at all: errands, screens, objects, dull or accidental recordings.
 Every other event gets a share that follows its importance. An id must not be in both lists."""
 @dataclass
@@ -202,12 +206,21 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     con.executemany("DELETE FROM events_ai WHERE event_id = ?", [(e,) for e in known if e not in live])
     salt = RULES_VERSION + ep.model + brief  # anything that would change an answer makes events be read again
     fresh = [d for d in todo if known.get(d.event_id) != d.digest(salt)]
-    if not settings.get("deep_scan"):
-        # A quick scan reads the most promising events only; the rest still take part, weighed by
-        # their own material. A deep scan reads every one.
+    from .pipeline import level
+
+    if note:
+        note(f"{len(todo)} events to weigh; planning with {ep.model}")
+        if len(todo) > len(fresh):
+            note(f"{len(todo) - len(fresh)} events are unchanged since they were last read, so that reading is kept")
+    if level(settings) == "quick":
+        # After a quick scan the most promising events are read; the rest still take part, weighed
+        # by their own material. After a standard or deep scan, every one is read.
         ranked = sorted(todo, key=lambda d: -sum(sorted((c.score for c in d.moments.values()), reverse=True)[:12]))
         keep = {d.event_id for d in ranked[:int(settings.get("quick_events", 60))]}
+        skipped = [d for d in fresh if d.event_id not in keep]
         fresh = [d for d in fresh if d.event_id in keep]
+        if skipped and note:
+            note(f"After a quick scan only the most promising events are read: {len(skipped)} others are weighed by their pictures and sound alone")
     failed = 0
 
     def read(d: Dossier):
@@ -222,8 +235,10 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                 progress(i / max(1, len(fresh)), f"Reading event {i} of {len(fresh)}")
             if isinstance(reply, Exception):
                 failed += 1
+                if note:
+                    note(f"{d.day}: could not be read ({type(reply).__name__}); weighed by its pictures and sound instead")
                 continue
-            data = {k: reply.get(k) for k in ("title", "summary", "category", "importance")}
+            data = {k: reply.get(k) for k in ("title", "summary", "category", "importance", "why")}
             data["importance"] = int(min(5, max(1, data["importance"] or 3)))
             title = (data.get("title") or "").strip()
             # Small models love to call things a "first". Keep the word only when the event's own notes use it.
@@ -232,7 +247,10 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                 title = title[:1].upper() + title[1:]
             data["title"] = title or "Untitled"
             if note:
-                note(f"{d.day}: {data['title']} — importance {data['importance']} of 5")
+                rated = [int(r.get("rating", 0)) for r in reply.get("ratings") or []]
+                why = (data.get("why") or data.get("summary") or "").strip()
+                note(f"{d.day}: {data['title']}, importance {data['importance']} of 5" + (f". {why}" if why else "")
+                     + (f" ({sum(1 for r in rated if r >= 4)} of {len(rated)} moments rated 4 or 5)" if rated else ""))
             con.execute("INSERT OR REPLACE INTO events_ai (event_id, digest, data, weight) VALUES (?, ?, ?, NULL)",
                         (d.event_id, d.digest(salt), json.dumps(data)))
             for c in d.moments.values():
@@ -252,7 +270,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
         data = json.loads(r["data"])
         lines.append(f"{r['event_id']} | {datetime.fromisoformat(r['t0']):%d %b} | {data['title']} | {data['category']} | importance {data['importance']} | "
                      f"{material.get(r['event_id'], '')} | {data['summary']}")
-    story, weights, problem = "", {}, ""
+    story, weights, problem, reasons = "", {}, "", {}
     if lines:
         if progress:
             progress(1.0, "Every event read")
@@ -263,6 +281,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
             reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head),
                          "\n".join(lines), YEAR_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)), think=think)
             story = reply.get("story") or ""
+            reasons = {int(x.get("id", -1)): (x.get("why") or "").strip() for x in reply.get("reasons") or [] if str(x.get("id", "")).lstrip("-").isdigit()}
             importance_of = {r["event_id"]: json.loads(r["data"])["importance"] for r in rows}
             for event_id in reply.get("leave_out") or []:
                 if importance_of.get(event_id, 5) <= 2:  # never drop an event that was judged to matter
@@ -284,16 +303,45 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     con.commit()
     final = {r["event_id"]: r["weight"] for r in con.execute("SELECT event_id, weight FROM events_ai")}
     titles = {r["event_id"]: json.loads(r["data"])["title"] for r in rows}
+    days = {r["event_id"]: f"{datetime.fromisoformat(r['t0']):%d %b}" for r in rows}
     headline = [titles[e] for e in titles if final.get(e) == HEADLINE]
-    dropped = sum(1 for e in titles if final.get(e) == LEFT_OUT)
+    left_out = [e for e in titles if final.get(e) == LEFT_OUT]
+    dropped = len(left_out)
     if note:
-        if headline:
-            note("Headline events of the year: " + "; ".join(headline))
-        note(f"{dropped} of {len(rows)} events left out as routine or empty")
+        if story:
+            note(f"The story of the year: {story}")
+        for e in titles:
+            if final.get(e) == HEADLINE:
+                note(f"Headline: {days[e]} {titles[e]}" + (f". {reasons[e]}" if reasons.get(e) else ""))
+        if left_out:
+            named = ", ".join(f"{days[e]} {titles[e]}" for e in left_out[:12])
+            note(f"Left out {dropped} of {len(rows)} events as routine or empty: {named}" + (f", and {dropped - 12} more" if dropped > 12 else ""))
+        else:
+            note(f"None of the {len(rows)} events left out")
+        shares = {}
+        for e in titles:
+            w = final.get(e)
+            if w not in (HEADLINE, LEFT_OUT, None):
+                shares[w] = shares.get(w, 0) + 1
+        if shares:
+            note("The rest get screen time by importance: " + ", ".join(
+                f"{n} {'a sequence' if w >= 6 else 'a few shots' if w >= 4 else 'a glimpse' if w >= 1 else 'a moment at most'}"
+                for w, n in sorted(shares.items(), reverse=True)))
     if progress:
         progress(1.0, "Done")
     return {"events": len(rows), "read": len(fresh) - failed, "failed": failed, "story": story, "model": ep.model, "problem": problem,
             "headline": headline, "left_out": dropped}
+
+
+def screen_time(con: sqlite3.Connection) -> list[tuple[str, float]]:
+    """The events with the most of the film, as (date and title, seconds), most first."""
+    titles = {r["event_id"]: json.loads(r["data"]).get("title") or "Untitled" for r in con.execute("SELECT event_id, data FROM events_ai")}
+    starts = {r["id"]: r["t0"] for r in con.execute("SELECT id, t0 FROM events")}
+    out = []
+    for r in con.execute("SELECT event_id, SUM(src_out - src_in) AS secs FROM edit_items WHERE event_id IS NOT NULL GROUP BY event_id ORDER BY secs DESC"):
+        day = f"{datetime.fromisoformat(starts[r['event_id']]):%d %b} " if r["event_id"] in starts else ""
+        out.append((f"{day}{titles.get(r['event_id'], 'an unread event')}", r["secs"]))
+    return out
 
 
 def guidance(con: sqlite3.Connection) -> dict | None:

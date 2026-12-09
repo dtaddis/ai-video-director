@@ -4,7 +4,7 @@ from __future__ import annotations
 import socket
 import webbrowser
 from pathlib import Path
-from typing import Annotated, Iterable, Optional
+from typing import Annotated, Callable, Iterable, Optional
 
 import typer
 from rich.console import Console
@@ -20,7 +20,7 @@ app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Turn a year of family photos and videos into a highlights film, entirely on this computer.")
 console = Console()
 ProjectOpt = Annotated[Optional[Path], typer.Option("--project", "-p", help="Project folder (default: the only one under ./projects).")]
-STAGES = ("visual", "speech", "people", "events")  # what "go" runs; "describe" and "voices" are run by "direct"
+STAGES = ("visual", "speech", "people", "events")  # the first steps of a scan, which "analyze" can also run one by one
 
 
 def _track(items: Iterable, total: int, description: str) -> Iterable:
@@ -60,7 +60,7 @@ def new(
     _add_music(proj, music)
     proj.save()
     console.print(f"Created [bold]{name}[/bold] at {root}")
-    console.print("Next: [bold]avd go[/bold]")
+    console.print("Next: [bold]avd scan[/bold], then [bold]avd direct[/bold]")
 
 
 def _add_sources(proj: Project, folders: list[Path]) -> None:
@@ -108,20 +108,22 @@ def ingest(project: ProjectOpt = None):
     _ingest(proj)
 
 
-def _ingest(proj: Project) -> None:
+def _ingest(proj: Project, track: Callable = _track, note: Callable[[str], None] | None = None) -> dict:
     from .ingest import ingest as run
 
     if not proj.sources:
         console.print("[red]No source folders yet. Add some with: avd add <folder>[/red]")
         raise typer.Exit(1)
+    note = note or console.print
     con = db.connect(proj.db_path)
     console.print(f"Scanning {len(proj.sources)} source folders")
-    result = run(con, proj.sources, _track, proj.settings.get("date_from") or None, proj.settings.get("date_to") or None)
-    console.print(f"Found {result['found']} files: {result['new_or_changed']} new or changed, "
-                  f"{result['duplicates']} duplicates, {result['outside']} outside the project's dates, {result['missing']} no longer on disk")
+    result = run(con, proj.sources, track, proj.settings.get("date_from") or None, proj.settings.get("date_to") or None)
+    note(f"Found {result['found']:,} photos and videos: {result['new_or_changed']:,} new or changed, "
+         f"{result['duplicates']:,} copies set aside, {result['outside']:,} outside the project's dates, {result['missing']:,} no longer on disk")
     for why in result["unreachable"]:
-        console.print(f"[yellow]Skipped for now: {why} Its files keep what was learned about them and are analysed once it can be read.[/yellow]")
+        note(f"Skipped for now: {why} Its files keep what was learned about them and are scanned once it can be read.")
     con.close()
+    return result
 
 
 @app.command()
@@ -145,12 +147,36 @@ def analyze(
     _analyze(proj, STAGES if stage == "all" else (stage,), limit)
 
 
-def _visual_and_speech(proj: Project, limit: Optional[int]) -> None:
+def _pictures_and_speech(proj: Project, track: Callable, limit: Optional[int] = None) -> tuple[dict, dict]:
     """Pictures on the processor and speech on the graphics card, at the same time."""
     import threading
 
-    columns = (TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), TimeRemainingColumn())
     result: dict = {}
+
+    def speech_side():
+        con2 = db.connect(proj.db_path)
+        try:
+            result["speech"] = pipeline.run_speech(proj, con2, track, limit, console.print)
+        except Exception as exc:  # noqa: BLE001  (reported below, after the pictures finish)
+            result["error"] = exc
+        finally:
+            con2.close()
+
+    side = threading.Thread(target=speech_side, daemon=True)
+    side.start()
+    con = db.connect(proj.db_path)
+    try:
+        r = pipeline.run_visual(proj, con, track, limit)
+    finally:
+        con.close()
+    side.join()
+    if "error" in result:
+        raise result["error"]
+    return r, result["speech"]
+
+
+def _visual_and_speech(proj: Project, limit: Optional[int]) -> None:
+    columns = (TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), TimeRemainingColumn())
     with Progress(*columns, console=console) as progress:
         def track(items, total, description):
             if not total:
@@ -161,27 +187,8 @@ def _visual_and_speech(proj: Project, limit: Optional[int]) -> None:
                 yield item
                 progress.advance(task)
 
-        def speech_side():
-            con2 = db.connect(proj.db_path)
-            try:
-                result["speech"] = pipeline.run_speech(proj, con2, track, limit, console.print)
-            except Exception as exc:  # noqa: BLE001  (reported below, after the pictures finish)
-                result["error"] = exc
-            finally:
-                con2.close()
-
-        side = threading.Thread(target=speech_side, daemon=True)
-        side.start()
-        con = db.connect(proj.db_path)
-        try:
-            r = pipeline.run_visual(proj, con, track, limit)
-        finally:
-            con.close()
-        side.join()
+        r, s = _pictures_and_speech(proj, track, limit)
     console.print(f"Visual analysis: {r['processed']} files" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
-    if "error" in result:
-        raise result["error"]
-    s = result["speech"]
     console.print(f"Speech: {s['processed']} files, {s['segments']} spoken segments" + (f", [red]{s['failed']} failed[/red]" if s["failed"] else ""))
 
 
@@ -215,26 +222,149 @@ def _analyze(proj: Project, stages: Iterable[str], limit: Optional[int]) -> None
     con.close()
 
 
+SCAN_STAGES = [("find", "Finding photos and videos"), ("pictures", "Measuring pictures, finding faces, transcribing speech"),
+               ("people", "Recognising people"), ("events", "Grouping into events"), ("voices", "Telling voices apart"),
+               ("watch", "Watching clips and photos"), ("sounds", "Listening for laughter and reactions"),
+               ("look", "Looking closely at the best moments")]
+
+
 @app.command()
-def go(
+def scan(
     project: ProjectOpt = None,
-    limit: Annotated[Optional[int], typer.Option(help="Only analyse this many files per stage (for a quick trial).")] = None,
-    show: Annotated[bool, typer.Option("--open/--no-open", help="Open the report when done.")] = True,
+    level: Annotated[Optional[str], typer.Option(help="quick, standard or deep (default: the project's own choice)")] = None,
 ):
-    """Do everything: ingest, analyse, and build the report. Safe to stop and re-run."""
+    """Go through every photo and video, all on this computer: dates and quality, faces and who
+    they are, what is said and by whom, what the vision model sees, and the moments worth a close
+    look. Everything the director needs, as text. Safe to stop and re-run."""
     proj = _open(project)
+    if level:
+        if level not in pipeline.LEVELS:
+            console.print(f"[red]Choose a level from: {', '.join(pipeline.LEVELS)}[/red]")
+            raise typer.Exit(1)
+        proj.settings["scan_level"] = level
+        proj.save()
+    _scan(proj)
+
+
+def _scan(proj: Project) -> None:
+    from . import edit, moments, voices
+    from .runstatus import Status
+
     keepawake.hold()  # hours of work: do not let the computer doze off
+    lvl = pipeline.level(proj.settings)
     lock = RunLock(proj.root)
     if not lock.acquire():
         console.print("[red]Another run is already working on this project.[/red]")
         raise typer.Exit(1)
+    st = Status(proj.root / "output" / "scan.json", [(k, label, 1 / len(SCAN_STAGES)) for k, label in SCAN_STAGES],
+                say=console.print, level=lvl)
+    con = None
     try:
-        _ingest(proj)
-        _analyze(proj, STAGES, limit)
-        _report(proj, show)
+        st.enter("find")
+        _ingest(proj, st.tracker, st.note)
+        con = db.connect(proj.db_path)
+        # Now the files are known, each step's share of the bar follows how long it should take.
+        est = pipeline.estimates(con)[lvl]
+        weights = {"find": 20, "pictures": est["pictures"] + 30, "people": 20, "events": 2, "voices": 30,
+                   "watch": est["watch"] + 10, "sounds": 30, "look": est["look"] + 10}
+        total = sum(weights.values())
+        st.stages = [(k, label, weights[k] / total) for k, label, _ in st.stages]
+        note = st.note
+        note(f"A {lvl} scan: roughly {_duration(sum(est.values()))} of work left on a typical graphics card")
+
+        st.enter("pictures")
+        r, s = _pictures_and_speech(proj, st.tracker)
+        how = "sampled at their keyframes" if pipeline.quick(proj.settings) else "analysed frame by frame"
+        if r["processed"] or r["failed"]:
+            note(f"Pictures: {r['processed']:,} files {how}" + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+        if s["processed"] or s["failed"]:
+            note(f"Speech: {s['processed']:,} recordings transcribed, {s['segments']:,} things said"
+                 + (f"; {s['failed']} could not be read" if s["failed"] else ""))
+        total_speech = (con.execute("SELECT COALESCE(SUM(t1 - t0), 0) FROM speech").fetchone()[0] or 0) / 60
+        note(f"{total_speech:,.0f} minutes of speech in the library")
+
+        st.enter("people")
+        found = pipeline.run_people(proj, con)
+        named = con.execute("SELECT COUNT(*) FROM people WHERE name IS NOT NULL AND name != ''").fetchone()[0]
+        note(f"{found} people recognised by face" + (f", {named} of them named by you" if named else "; name them on the People tab"))
+
+        st.enter("events")
+        n_events = pipeline.run_events(proj, con)
+        note(f"{n_events} events: each a stretch of filming, split where nothing was taken for {proj.settings['event_gap_hours']:g} hours")
+
+        st.enter("voices")
+        made = voices.embed(con, st.tracker)
+        told = voices.rebuild(con)
+        note(f"{told} voices told apart" + (f" ({made:,} new voice-prints)" if made else ""))
+
+        st.enter("watch")
+        only = None
+        if lvl == "quick":  # the most promising of each event; a standard or deep scan watches everything
+            only = pipeline.quick_picks(con, proj.root, int(proj.settings.get("quick_per_event", 1)),
+                                        int(proj.settings.get("quick_describe", pipeline.QUICK_WATCH)))
+            note(f"Chose {len(only):,} clips and photos for the vision model to watch: the most promising of each event")
+        r = pipeline.run_describe(proj, con, st.tracker, say=console.print, only=only)
+        seen = pipeline.summary(con)["described"]
+        note(f"{seen:,} clips and photos watched and described" + (f" ({r['processed']:,} new this time)" if r["processed"] else " (all from earlier)")
+             + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+
+        st.enter("sounds")
+        try:
+            r = pipeline.run_sounds(proj, con, st.tracker)
+            heard = con.execute("SELECT COUNT(*) FROM sounds WHERE label != 'sudden loud sound'").fetchone()[0]
+            note(f"{heard:,} laughs, shrieks, cheers and other sounds heard" + (f" ({r['processed']:,} clips listened to now)" if r["processed"] else "")
+                 + (f"; {r['failed']} could not be read" if r["failed"] else ""))
+        except Exception as exc:  # the sound model could not be fetched or run: carry on without it
+            note(f"Could not listen for reactions ({type(exc).__name__}: {exc}); carrying on without")
+
+        st.enter("look")
+        per, most = moments.caps(proj.settings)
+        picks = moments.picks_for_highlights(con, edit.candidates(con, proj.root), per, most)
+        note(f"Chose {len(picks):,} clips for a close look" + ("" if lvl == "deep" else f": the most promising {per} of each event, {most} at most")
+             + (", at every moment worth it in each" if moments.full_looks(proj.settings) else ", at the strongest moment of each"))
+        moments.look_at(con, proj.root, proj.settings, picks, st.write, note)
+
+        summary = pipeline.summary(con)
+        con.close()
+        con = None
+        try:
+            _report(proj, False)
+        except Exception as exc:  # noqa: BLE001  (the report is a convenience; the scan itself is done)
+            console.print(f"[yellow]The report could not be written: {exc}[/yellow]")
+        st.finish(level=lvl, files=summary["videos"] + summary["photos"], people=summary["people"], events=summary["events"],
+                  described=summary["described"], looked=summary["looked"], speech_minutes=summary["speech_minutes"])
+    except typer.Exit:
+        st.fail(RuntimeError("No folders to search yet. Add some on the Project tab."))
+        raise
+    except Exception as exc:
+        st.fail(exc)
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
     finally:
+        if con is not None:
+            con.close()
         archive.mark_unsaved(proj.root)
         lock.release()
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 90:
+        return "a minute"
+    if seconds < 3600:
+        return f"{round(seconds / 60)} minutes"
+    return f"{seconds / 3600:.1f} hours"
+
+
+@app.command()
+def go(
+    project: ProjectOpt = None,
+    show: Annotated[bool, typer.Option("--open/--no-open", help="Open the report when done.")] = True,
+):
+    """The same as scan, then open the report. Safe to stop and re-run."""
+    proj = _open(project)
+    _scan(proj)
+    if show:
+        _report(proj, True)
 
 
 @app.command()
@@ -323,7 +453,7 @@ def build_edit(
     s = edit.stats(edit.load(con))
     con.close()
     if not s["items"]:
-        console.print("[red]Nothing to build from yet. Run: avd go[/red]")
+        console.print("[red]Nothing to build from yet. Run: avd scan[/red]")
         raise typer.Exit(1)
 
     def share(kind: str) -> str:
@@ -395,100 +525,47 @@ def export(project: ProjectOpt = None):
     console.print("In Resolve: File > Import > Timeline, and choose the .fcpxml file.")
 
 
-DIRECT_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.55),
-                 ("sounds", "Listening for laughter and reactions", 0.04), ("look", "Looking closely at the moments", 0.17),
-                 ("read", "Reading each event", 0.17), ("year", "Weighing up the year", 0.02), ("build", "Building the film", 0.02)]
-# A film told through what people say also has its script written, from every line spoken. The
-# close look comes between reading what was said and writing the script: it looks at the clips
-# the passages want to show.
-STORY_STAGES = [("voices", "Listening to voices", 0.03), ("watch", "Watching clips and photos", 0.45),
-                ("sounds", "Listening for laughter and reactions", 0.04), ("read", "Reading each event", 0.07),
-                ("year", "Weighing up the year", 0.01), ("script", "Reading what was said", 0.2),
-                ("look", "Looking closely at the moments", 0.12), ("film", "Writing the script", 0.06), ("build", "Building the film", 0.02)]
+# Directing is deciding: the planning model reads what the scan found (all of it text) and
+# decides what the film is about, then the film is built. A film told through what people say
+# also has its script written from every line spoken; between reading what was said and writing
+# the script, the clips the passages want to show get a close look if the scan has not given them one.
+DIRECT_STAGES = [("read", "Reading each event", 0.85), ("year", "Weighing up the year", 0.1), ("build", "Building the film", 0.05)]
+STORY_STAGES = [("read", "Reading each event", 0.3), ("year", "Weighing up the year", 0.04), ("script", "Reading what was said", 0.3),
+                ("look", "Looking closely at the clips the script wants", 0.2), ("film", "Writing the script", 0.12), ("build", "Building the film", 0.04)]
 
 
 @app.command()
 def direct(project: ProjectOpt = None):
-    """The considered cut: watch every clip, work out who is talking, let the planning model
-    decide what the year's film is about, then build the edit. Safe to stop and re-run."""
-    import json
-    import time
-
-    from . import director, edit, moments, script, voices
+    """The considered cut: the planning model reads what the scan found, decides what the year's
+    film is about and which moments tell it, then the edit is built. Run a scan first. Safe to stop and re-run."""
+    from . import director, edit, moments, script
+    from .runstatus import Status
 
     proj = _open(project)
     story = proj.settings.get("telling") == "story"
-    stages = STORY_STAGES if story else DIRECT_STAGES
     keepawake.hold()
-    out_dir = proj.root / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    status = out_dir / "direct.json"
-    st = {"stage": "voices", "since": time.time(), "started": time.time(), "done": [], "notes": [], "last": 0.0}
-
-    def write(part: float, message: str, **extra) -> None:
-        """Progress for the app: where we are, what has been decided, and how long this step has left."""
-        now = time.time()
-        if now - st["last"] < 0.5 and not extra:
-            return
-        st["last"] = now
-        before = sum(share for key, _, share in stages if key in st["done"])
-        share = next(share for key, _, share in stages if key == st["stage"])
-        eta = (now - st["since"]) * (1 - part) / part if 0.04 < part < 1 and now - st["since"] > 5 else None
-        status.write_text(json.dumps({
-            "fraction": before + share * part, "message": message, "running": True, "stage": st["stage"],
-            "stages": [{"key": key, "label": label, "state": "done" if key in st["done"] else "now" if key == st["stage"] else "todo"}
-                       for key, label, _ in stages],
-            "eta_seconds": eta, "elapsed": now - st["started"], "notes": st["notes"][-80:], **extra}), encoding="utf-8")
-
-    def enter(stage: str) -> None:
-        if st["stage"] != stage:
-            st["done"].append(st["stage"])
-        st["stage"], st["since"] = stage, time.time()
-        write(0.0, next(label for key, label, _ in stages if key == stage), entered=stage)
-
-    def note(text: str) -> None:
-        st["notes"].append(text)
-        console.print(f"  {text}")
-
-    def tracker(items, total, description):
-        for i, item in enumerate(items, start=1):
-            yield item
-            write(i / max(1, total), f"{description}: {i:,} of {total:,}")
-
+    st = Status(proj.root / "output" / "direct.json", STORY_STAGES if story else DIRECT_STAGES, say=console.print)
+    write, note, enter = st.write, st.note, st.enter
     lock = RunLock(proj.root)
     if not lock.acquire():
         console.print("[red]Another run is already working on this project.[/red]")
         raise typer.Exit(1)
     con = db.connect(proj.db_path)
     try:
-        enter("voices")
-        made = voices.embed(con, tracker)
-        found = voices.rebuild(con)
-        note(f"{found} voices told apart" + (f" ({made:,} new voice-prints)" if made else ""))
-        enter("watch")
-        only = None
-        if pipeline.quick(proj.settings):  # the most promising of each event; a deep scan watches everything
-            only = pipeline.quick_picks(con, proj.root, int(proj.settings.get("quick_per_event", 1)), int(proj.settings.get("quick_describe", 300)))
-        r = pipeline.run_describe(proj, con, tracker, say=console.print, only=only)
-        seen = pipeline.summary(con)["described"]
-        note(f"{seen:,} clips and photos described" + (f" ({r['processed']:,} new this time)" if r["processed"] else " (all from earlier)")
-             + (f"; {r['failed']} could not be read" if r["failed"] else ""))
-        enter("sounds")
-        try:
-            r = pipeline.run_sounds(proj, con, tracker)
-            heard = con.execute("SELECT COUNT(*) FROM sounds WHERE label != 'sudden loud sound'").fetchone()[0]
-            note(f"{heard:,} laughs, shrieks, cheers and other sounds heard" + (f" ({r['processed']:,} clips listened to now)" if r["processed"] else "")
-                 + (f"; {r['failed']} could not be read" if r["failed"] else ""))
-        except Exception as exc:  # the sound model could not be fetched or run: carry on without it
-            note(f"Could not listen for reactions ({type(exc).__name__}: {exc}); carrying on without")
+        enter("read")
+        s = pipeline.summary(con)
+        if not s["events"] or not s["visual_done"]:
+            raise RuntimeError("Nothing has been scanned yet. Scan the footage first, on the Scan tab.")
+        lvl = pipeline.level(proj.settings)
+        note(f"Working from a {lvl} scan: {s['described']:,} clips and photos watched, {s['looked']:,} clips looked at closely, "
+             f"{s['speech_minutes']:,.0f} minutes of speech, {s['people']} people")
+        if s["visual_pending"] or s["speech_pending"]:
+            note(f"{s['visual_pending'] + s['speech_pending']:,} scanning steps are still to do and those files are left out for now: "
+                 "scan again to bring them in")
 
         def look(ids: list[int]) -> None:
             moments.look_at(con, proj.root, proj.settings, ids, write, note)
 
-        if not story:
-            enter("look")
-            look(moments.picks_for_highlights(con, edit.candidates(con, proj.root), *moments.caps(proj.settings)))
-        enter("read")
         d = director.direct(con, proj.root, proj.settings, write, note, enter)
         console.print(f"Director ({d['model']}): {d['events']} events weighed" + (f", [red]{d['failed']} failed[/red]" if d["failed"] else ""))
         if d["problem"]:
@@ -507,22 +584,19 @@ def direct(project: ProjectOpt = None):
         edit.build(con, proj.root, proj.settings)
         s = edit.stats(edit.load(con))
         note(f"The film: {s['seconds'] / 60:.1f} minutes in {s['items']} shots")
+        biggest = director.screen_time(con)[:6]
+        if biggest:
+            note("Most screen time: " + "; ".join(f"{title} ({secs / 60:.1f} min)" for title, secs in biggest))
     except Exception as exc:
-        status.write_text(json.dumps({"fraction": 0.0, "message": f"{type(exc).__name__}: {exc}", "error": True, "running": False,
-                                      "notes": st["notes"][-80:]}), encoding="utf-8")
+        st.fail(exc)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
     finally:
         con.close()
         archive.mark_unsaved(proj.root)
         lock.release()
-    st["done"].append("build")
-    status.write_text(json.dumps({
-        "fraction": 1.0, "message": "Done", "done": True, "running": False, "elapsed": time.time() - st["started"],
-        "stages": [{"key": key, "label": label, "state": "done"} for key, label, _ in stages], "notes": st["notes"][-80:],
-        "summary": {"minutes": s["seconds"] / 60, "shots": s["items"], "headline": d["headline"], "left_out": d["left_out"],
-                    "events": d["events"], "story": proj.settings["story"],
-                    "passages": len(written["passages"]) if written else None}}), encoding="utf-8")
+    st.finish(minutes=s["seconds"] / 60, shots=s["items"], headline=d["headline"], left_out=d["left_out"],
+              events=d["events"], story=proj.settings["story"], passages=len(written["passages"]) if written else None)
     console.print(f"Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
 
 

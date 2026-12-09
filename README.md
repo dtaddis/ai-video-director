@@ -27,14 +27,16 @@ across versions.
   with its own sound. Shots are chosen for what happens in them; steadiness only rules out footage too shaky to watch.
   For a highlights film the close look covers the most promising clips of each event; for a story film, the clips
   the script wants to show and those where people can be heard reacting. Everything here stays on your computer.
-- **Quick scan and Deep scan** – by default a quick scan makes a rough cut in about half an hour: big videos are
-  sampled at their keyframes every two seconds (on the graphics card's video decoder), speech and pictures are
-  analysed at the same time, sounds are tagged while the speech is in memory, and only the most promising clip of
-  each event is watched, the most promising events read, and the best moments looked at closely. Tick *Deep scan*
-  in the Project tab for the finished film: every frame, every clip watched, every event read, every video looked
-  at closely. It takes hours on a big library and builds on what the quick scan found.
-- **Directing** – a planning model reads those notes with the transcripts, your description of your family, the mood
-  you want and your cast list. It names each event, picks the headline events of the year, and rates the moments.
+- **Scan** – everything above happens on the Scan tab, all on your computer, at one of three levels, each shown
+  with how long it should take. *Quick* makes a rough cut in about half an hour: big videos are sampled at their
+  keyframes every two seconds (on the graphics card's video decoder), speech and pictures are analysed at the same
+  time, only the most promising clip of each event is watched and the strongest moments looked at closely.
+  *Standard* samples the same way but watches every clip and photo and looks closely at the three most promising
+  clips of each event. *Deep* analyses every frame and looks closely at every video: hours on a big library. Each
+  builds on what a quicker one found, and the scan says as it goes what it has found.
+- **Directing** – Direct, on the Film tab, only decides. A planning model reads what the scan found, as text, with
+  your description of your family, the mood you want and your cast list. It names each event and says why it
+  matters, picks the headline events of the year and why, rates the moments, and says which events it left out.
 - **Story films** – for a tour, a documentary or a vlog, choose *A story told through what is said*. The planning
   model reads every line spoken, with its exact time, picks whole passages (an explanation from its first word to its
   last, moved onto sentence boundaries so nobody is cut off), and writes them into a script with an outline and

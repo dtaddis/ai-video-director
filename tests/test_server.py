@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -212,10 +213,32 @@ def test_quit_closes_the_app_and_says_what_carries_on(client):
     assert closed == [True]  # told the server to stop, after answering
 
 
-def test_deep_scan_is_a_project_setting(client):
+def test_scan_level_is_a_project_setting_with_estimates(client, tmp_path):
     assert client.get("/api/state").json()["project"]["summary"]["looked"] == 0
-    client.post("/api/settings", json={"deep_scan": True})
-    assert client.get("/api/state").json()["project"]["settings"]["deep_scan"] is True
+    assert client.get("/api/state").json()["project"]["settings"]["scan_level"] == "quick"
+    p = client.get("/api/progress").json()
+    est = p["estimates"]
+    assert p["level"] == "quick" and est["quick"] <= est["standard"] <= est["deep"]  # more thorough takes longer
+    assert client.post("/api/settings", json={"scan_level": "deep"}).status_code == 200
+    assert client.get("/api/progress").json()["level"] == "deep"
+    assert client.post("/api/settings", json={"scan_level": "thorough"}).status_code == 400
+    # A project saved when Deep scan was a tick box keeps it.
+    cfg = tmp_path / "projects" / "test" / "project.json"
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    data["settings"].pop("scan_level")
+    data["settings"]["deep_scan"] = True
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    assert Project.load(cfg.parent).settings["scan_level"] == "deep"
+
+
+def test_direct_waits_for_a_scan(client, tmp_path):
+    con = db.connect(tmp_path / "projects" / "test" / "library.db")
+    con.execute("DELETE FROM done WHERE stage = 'visual'")
+    con.commit()
+    con.close()
+    r = client.post("/api/smart", json={"action": "start"})
+    assert r.status_code == 400 and "Scan" in r.json()["detail"]
+    assert client.get("/api/smart").json()["scan"]["never"] is True
 
 
 def test_who_filmed_a_clip_and_the_camera_voice(client, tmp_path):

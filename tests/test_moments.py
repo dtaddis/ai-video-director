@@ -204,8 +204,10 @@ def test_a_short_last_picture_has_no_empty_row():
     assert shapes == [(186, 326), (90, 326)]
 
 
-def test_a_deep_scan_looks_at_every_clip():
-    assert moments.caps({}) == (1, 30)  # quick: the best clip of the best days
-    per, most = moments.caps({"deep_scan": True})
+def test_each_scan_level_looks_at_more():
+    assert moments.caps({}) == (1, 30) and not moments.full_looks({})  # quick: the strongest moment of the best clip of the best days
+    assert moments.caps({"scan_level": "standard"}) == (3, 150) and moments.full_looks({"scan_level": "standard"})
+    per, most = moments.caps({"scan_level": "deep"})
     assert per >= 1000 and most >= 1000
-    assert moments.caps({"deep_scan": True, "look_clips": 300}) == (per, 300)  # a set number still wins
+    assert moments.caps({"deep_scan": True}) == (per, most)  # a project from before there were levels
+    assert moments.caps({"scan_level": "deep", "look_clips": 300}) == (per, 300)  # a set number still wins

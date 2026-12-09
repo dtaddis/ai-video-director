@@ -285,8 +285,8 @@ def look_at(con: sqlite3.Connection, root: Path, settings: dict, media_ids: list
 
     from . import db, understand
 
-    deep = bool(settings.get("deep_scan"))
-    stage = LOOK_STAGE if deep else LOOK_STAGE + "q"  # a quick look covers one instant; a deep scan looks again
+    deep = full_looks(settings)
+    stage = LOOK_STAGE if deep else LOOK_STAGE + "q"  # a quick look covers one instant; a fuller scan looks again
     done = {r[0] for r in con.execute("SELECT media_id FROM done WHERE stage IN (?, ?)", (LOOK_STAGE, stage))}
     wanted = [m for m in dict.fromkeys(media_ids) if m not in done]
     if not wanted:
@@ -462,9 +462,20 @@ SECONDS_PER_CLIP = 20  # a close look at one whole clip, on a typical GPU
 
 def caps(settings: dict) -> tuple[int, int]:
     """How many clips get a close look: (in each event, in all). A deep scan looks at every
-    clip worth showing; otherwise the most promising few of each event."""
-    per, most = (10_000, 10_000) if settings.get("deep_scan") else (1, 30)  # quick: the best clip of the best days
+    clip worth showing, a standard one at the most promising few of each event, a quick one
+    at the best clip of the best days."""
+    from . import pipeline
+
+    per, most = {"quick": (1, pipeline.QUICK_LOOKS), "standard": (pipeline.STANDARD_LOOKS_PER_EVENT, pipeline.STANDARD_LOOKS),
+                 "deep": (10_000, 10_000)}[pipeline.level(settings)]
     return int(settings.get("look_per_event") or per), int(settings.get("look_clips") or most)
+
+
+def full_looks(settings: dict) -> bool:
+    """Whether each clip looked at gets every moment worth it looked at, not only the strongest."""
+    from . import pipeline
+
+    return pipeline.level(settings) != "quick"
 
 
 def picks_for_highlights(con: sqlite3.Connection, cands: list, per_event: int = 5, most: int = 80) -> list[int]:

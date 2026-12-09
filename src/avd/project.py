@@ -29,7 +29,7 @@ DEFAULT_SETTINGS = {
     "mood": "",  # the feeling you want, e.g. "Warm and nostalgic"; guides which moments are chosen
     "story": "",  # the planning model's outline of the year, written when it directs the film
     "describe_parallel": 2,  # requests sent to the model at once
-    "deep_scan": False,  # a close look at every video, not only the most promising of each event (hours)
+    "scan_level": "quick",  # quick | standard | deep: how thoroughly the footage is gone through (see pipeline.LEVELS)
     # Only media taken between these dates (YYYY-MM-DD, inclusive) is used; empty means no limit
     "date_from": "",
     "date_to": "",
@@ -104,7 +104,11 @@ class Project:
     @classmethod
     def load(cls, root: Path) -> "Project":
         data = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
-        settings = {**DEFAULT_SETTINGS, **data.get("settings", {})}
+        stored = dict(data.get("settings", {}))
+        if "scan_level" not in stored and "deep_scan" in stored:  # from before there were levels: a ticked Deep scan stays deep
+            stored["scan_level"] = "deep" if stored["deep_scan"] else "quick"
+        stored.pop("deep_scan", None)
+        settings = {**DEFAULT_SETTINGS, **stored}
         return cls(root=root, name=data["name"], sources=data.get("sources", []), music=data.get("music", []), settings=settings)
 
 

@@ -64,7 +64,7 @@ def build(con: sqlite3.Connection, root: Path, name: str, max_per_event: int = 4
     out.append("</div>")
     if s["visual_pending"] or s["speech_pending"]:
         out.append(f"<div class='warn'>Analysis is not finished: {s['visual_pending']} files still need visual analysis "
-                   f"and {s['speech_pending']} need transcription. Run <code>avd go</code> to continue.</div>")
+                   f"and {s['speech_pending']} need transcription. Run <code>avd scan</code> to continue.</div>")
     guessed = s["date_sources"].get("mtime", 0)
     if guessed:
         out.append(f"<div class='warn'>{guessed} files had no capture date in their metadata or name, so the file's "

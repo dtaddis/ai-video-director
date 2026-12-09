@@ -92,7 +92,7 @@ function applyState(st) {
   S.project = st.project;
   S.projects = st.projects;
   $('#projectName').textContent = S.project ? S.project.name : '';
-  if (S.project) S.progress = { running: S.project.running, summary: S.project.summary, log: [] };
+  if (S.project) S.progress = { ...(S.progress || {}), running: S.project.running, summary: S.project.summary };
   updatePill();
 }
 
@@ -132,11 +132,12 @@ function updatePill() {
   pill.hidden = false;
   const s = p.summary;
   const total = s.visual_done + s.visual_pending;
-  pill.classList.toggle('busy', p.running);
-  if (p.running) pill.textContent = `Analysing… ${num(s.visual_done)} of ${num(total)} files`;
-  else if (!total) pill.textContent = 'No files yet';
-  else if (s.visual_pending || s.speech_pending) pill.textContent = `${num(s.visual_pending + s.speech_pending)} analysis steps to go`;
-  else pill.textContent = 'Analysis complete';
+  const scanning = !!p.scanning;
+  pill.classList.toggle('busy', scanning);
+  if (scanning) pill.textContent = `Scanning… ${Math.round(100 * ((p.scan && p.scan.fraction) || 0))}%`;
+  else if (!total) pill.textContent = S.project.sources.length ? 'Not scanned yet' : 'No files yet';
+  else if (s.visual_pending || s.speech_pending) pill.textContent = `${num(s.visual_pending + s.speech_pending)} scanning steps to go`;
+  else pill.textContent = 'Scanned';
 }
 
 // Quit: save first if you like, decide about anything still running, then close the app.
@@ -182,14 +183,14 @@ async function poll() {
   if (!S.project) return;
   let p;
   try { p = await api('/api/progress'); } catch { return; }
-  const wasRunning = S.progress && S.progress.running;
+  const wasScanning = S.progress && S.progress.scanning;
   S.progress = p;
   updatePill();
-  if (S.view === 'setup') updateAnalysisCard();
-  if (wasRunning && !p.running) {
+  if (S.view === 'scan') drawScan();
+  if (wasScanning && !p.scanning) {
     await Promise.all([loadLibrary(), loadPeople()]);
-    if (S.view !== 'setup') show(S.view);
-    toast('Analysis finished.');
+    if (!['setup', 'scan'].includes(S.view)) show(S.view);
+    toast(p.scan && p.scan.done ? 'The scan has finished.' : 'The scan has stopped.');
   }
 }
 
@@ -205,7 +206,7 @@ function show(name) {
   view.replaceChildren();
   clearTimeout(F.timer);
   clearTimeout(F.smartTimer);
-  ({ library: renderLibrary, people: renderPeople, film: renderFilm, timeline: renderTimeline, photos: renderPhotos, setup: renderSetup })[name]();
+  ({ library: renderLibrary, people: renderPeople, film: renderFilm, timeline: renderTimeline, photos: renderPhotos, setup: renderSetup, scan: renderScan })[name]();
 }
 
 function emptyState(title, text, action) {
@@ -240,8 +241,10 @@ function personFilter(label) {
 function renderLibrary() {
   if (!S.project) return show('setup');
   if (!S.items.length) {
-    view.append(emptyState('Nothing in the library yet', 'Add your folders in the Project tab, then press Go.',
-      h('button', { class: 'primary', onclick: () => show('setup') }, 'Open the Project tab')));
+    view.append(emptyState('Nothing in the library yet', S.project.sources.length
+      ? 'Scan the footage on the Scan tab: what it finds appears here as it goes.' : 'Add your folders on the Project tab, then scan them on the Scan tab.',
+      S.project.sources.length ? h('button', { class: 'primary', onclick: () => show('scan') }, 'Open the Scan tab')
+        : h('button', { class: 'primary', onclick: () => show('setup') }, 'Open the Project tab')));
     return;
   }
   let searchTimer;
@@ -593,7 +596,7 @@ async function renderLightbox() {
     d.kind === 'video' ? h('label', { class: 'field small', style: 'margin:0', title: 'Leave empty when it was the usual person (the voice marked Behind the camera in People)' },
       'Filmed by', h('input', { type: 'text', value: d.filmed_by || '', placeholder: 'the usual person', 'aria-label': 'Filmed by',
         onchange: async e => {
-          try { await api('/api/filmed_by', { media_ids: [d.id], name: e.target.value }); toast('Saved. This clip will be watched again at the next Direct.'); } catch (err) { toast(err.message); }
+          try { await api('/api/filmed_by', { media_ids: [d.id], name: e.target.value }); toast('Saved. This clip will be watched again at the next scan.'); } catch (err) { toast(err.message); }
         } })) : null,
     d.speech.length ? h('div', {}, h('h3', {}, 'What was said'),
       h('div', { class: 'transcript', style: 'margin-top:6px' }, ...d.speech.map(s =>
@@ -683,7 +686,7 @@ function renderPeople() {
   const page = h('div', { class: 'page' });
   view.append(page);
   if (!S.people.length) {
-    page.append(emptyState('No people found yet', 'People appear here once analysis has looked through your photos and videos.'));
+    page.append(emptyState('No people found yet', 'People appear here once the scan (on the Scan tab) has looked through your photos and videos.'));
     return;
   }
   S.picked = S.picked || new Set();
@@ -823,7 +826,7 @@ async function renderVoices(page, names) {
             const fresh = (await api(`/api/voices/${v.id}`, { camera: e.target.checked })).voices.find(x => x.id === v.id);
             const box = e.target.closest('.pcard').querySelector('input[type=text]');
             if (fresh && box && box.value !== (fresh.name || '')) { box.value = fresh.name || ''; box.style.fontStyle = 'normal'; }
-            toast(e.target.checked ? 'Marked as the person filming. Clips with this voice will be watched again at the next Direct.' : 'No longer the person filming.');
+            toast(e.target.checked ? 'Marked as the person filming. Clips with this voice will be watched again at the next scan.' : 'No longer the person filming.');
           } catch (err) { toast(err.message); }
         } }), ' Behind the camera'),
       h('span', { class: 'dim small' }, `heard ${num(v.n_segments)} times${v.suggested ? ' · name is a guess' : ''}`)));
@@ -866,7 +869,7 @@ async function renderPhotos() {
       } }, 'Copy the highlights to a folder'),
       total));
   if (!data.periods.length) {
-    page.append(emptyState('No photos to choose from yet', 'Highlights appear here once analysis has looked at your photos.'));
+    page.append(emptyState('No photos to choose from yet', 'Highlights appear here once the scan (on the Scan tab) has looked at your photos.'));
     return;
   }
   const count = () => {
@@ -1093,7 +1096,6 @@ function renderSetup() {
       set.telling === 'story' ? h('p', { class: 'dim small', style: 'margin-top:-4px' },
         'The planning model reads every line that was said, with its exact time, picks whole passages (an explanation from its start to its end), and writes them into a script. ',
         'Long passages cut away to the pictures being talked about while the words carry on.') : null,
-      deepScan(set, save),
       h('div', { class: 'field' }, h('span', {}, 'Mood'), moodInput),
       moodChips,
       h('label', { class: 'field', style: 'margin-top:14px' }, 'About your family, and what matters in this film',
@@ -1133,8 +1135,9 @@ function renderSetup() {
       level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
       level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
       level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')),
-    h('div', { class: 'card', id: 'analysis' }));
-  updateAnalysisCard();
+    S.project.sources.length ? h('div', { class: 'card' }, h('h2', {}, 'Next: scan the footage'),
+      h('p', { class: 'dim small', style: 'margin-top:0' }, 'The Scan tab goes through every photo and video on this computer, finding the people, what is said and the moments worth showing.'),
+      h('button', { class: 'primary', onclick: () => show('scan') }, 'Open the Scan tab')) : '');
   // Dropping folders and audio files. A web page is told a dropped item's name and contents but not where
   // it lives, so music is copied into the project and a folder is looked for near the ones already added.
   const dropzone = (id, handle) => {
@@ -1181,29 +1184,114 @@ function ask(message, buttons, prompt) {
   });
 }
 
-function updateAnalysisCard() {
-  const card = $('#analysis');
+// ------------------------------------------------------------------ scan
+
+// How thoroughly the footage is gone through on this computer before the film is directed.
+const LEVELS = [
+  { key: 'quick', name: 'Quick', about: 'A rough cut. Videos are sampled every two seconds at their keyframes, all the speech is transcribed and faces are found. '
+      + 'The vision model watches the most promising clip or photo of each event and looks closely at the strongest moment of the best 30 clips. Direct then reads the 60 most promising events.' },
+  { key: 'standard', name: 'Standard', about: 'Sampled the same way, but the vision model watches every clip and photo, and the three most promising clips of each event (150 at most) '
+      + 'get a close look at every moment worth it: the first rip of the paper, the laugh that follows. Direct reads every event. A good film from a big library overnight.' },
+  { key: 'deep', name: 'Deep', about: 'Everything: every video analysed frame by frame, every clip and photo watched, and every video looked at closely. '
+      + 'The film catches the most of what matters; on a big library it takes many hours.' },
+];
+const fmtLeft = s => (s < 1 ? 'done' : s < 90 ? 'about a minute' : s < 5400 ? `about ${Math.max(5, Math.round(s / 300) * 5)} minutes` : `about ${Math.round(s / 1800) / 2} hours`);
+const feed = notes => h('ol', { class: 'feed', reversed: true }, ...[...(notes || [])].reverse().map(n => h('li', {}, n)));
+
+// A long run as it goes: its steps, how far through, how long is left, and what it has found or decided.
+function runView(r, heading, stop) {
+  return [
+    h('ul', { class: 'steps' }, ...(r.stages || []).map(st => h('li', { class: st.state }, st.state === 'done' ? '✓ ' : st.state === 'now' ? '● ' : '○ ', st.label))),
+    h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(100 * (r.fraction || 0))}%` })),
+    h('div', {}, r.message || 'Working…', r.eta_seconds ? h('span', { class: 'dim' }, ` · ${fmtEta(r.eta_seconds)} left in this step`) : null,
+      r.elapsed ? h('span', { class: 'dim' }, ` · ${fmtDur(r.elapsed)} so far`) : null),
+    h('div', { class: 'toolbar', style: 'margin:10px 0 0' }, h('button', { onclick: stop }, 'Stop'),
+      h('span', { class: 'dim small' }, 'It can be stopped at any time and carries on from where it left off.')),
+    (r.notes || []).length ? h('div', {}, h('h3', { style: 'margin-top:14px' }, heading), feed(r.notes)) : '',
+  ];
+}
+
+function renderScan() {
+  if (!S.project) return show('setup');
+  const page = h('div', { class: 'page' });
+  view.append(page);
+  page.append(h('h2', {}, 'Scan'),
+    h('p', { class: 'hint' }, 'The scan goes through every photo and video, all on this computer: when each was taken and how good it looks, whose faces are in it, ',
+      'what is said and by whom, what the vision model sees happening, and the moments worth a close look. Nothing leaves this computer. ',
+      'Then Direct, on the Film tab, decides what the film is about from what the scan found.'),
+    h('div', { class: 'card' }, h('div', { id: 'scanBox' }, h('p', { class: 'dim' }, 'Working out how long each level takes…'))),
+    h('div', { class: 'card', id: 'scanFound' }));
+  drawScan();
+  poll();
+}
+
+function drawScan() {
+  const box = $('#scanBox');
+  const p = S.progress;
+  if (!box || !p || !p.estimates) return;
+  if (box.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;  // not while a level is being chosen
+  const wasOpen = box.querySelector('details') && box.querySelector('details').open;
+  const r = p.scan || {};
+  const est = p.estimates;
+  const s = p.summary;
+  const level = (p.scanning && r.level) || S.project.settings.scan_level || p.level;
+  const lv = LEVELS.find(l => l.key === level) || LEVELS[0];
+  const act = async action => {
+    try { S.progress = await api('/api/run', { action }); } catch (err) { toast(err.message); }
+    drawScan(); updatePill();
+  };
+  const choose = h('select', { 'aria-label': 'How thorough the scan is', style: 'max-width:420px', disabled: !!p.scanning, onchange: async e => {
+    try { Object.assign(S.project.settings, await api('/api/settings', { scan_level: e.target.value })); markUnsaved(); } catch (err) { toast(err.message); }
+    e.target.blur();
+    drawScan();
+  } }, ...LEVELS.map(l => h('option', { value: l.key, selected: l.key === level }, `${l.name}: ${fmtLeft(est[l.key])}`)));
+  const left = est[level];
+  const head = [
+    h('label', { class: 'field', style: 'margin:0' }, 'How thorough', choose),
+    h('p', { class: 'small', style: 'margin:6px 0 4px' }, lv.about),
+    h('p', { class: 'dim small', style: 'margin:0 0 12px' }, !S.project.sources.length ? 'Add the folders to scan on the Project tab first.'
+      : left < 1 ? `Everything a ${lv.name.toLowerCase()} scan does is done for the files found so far. Scan again after adding folders or new footage.`
+      : `${fmtLeft(left)[0].toUpperCase()}${fmtLeft(left).slice(1)} left on a typical graphics card, for the files found so far. `
+        + 'What is done is remembered: it can stop and carry on, and a more thorough level builds on a quicker one.'),
+  ];
+  if (p.scanning) {
+    box.replaceChildren(...head, ...runView(r, 'What it has found so far', () => act('stop')));
+  } else {
+    box.replaceChildren(...head,
+      h('div', { class: 'toolbar', style: 'margin:0 0 8px' },
+        h('button', { class: 'primary big', disabled: !S.project.sources.length, onclick: () => act('start') },
+          !s.visual_done ? 'Start the scan' : left < 1 ? 'Scan again' : 'Carry on scanning'),
+        r.done ? h('span', { class: 'dim small' }, `The last scan (${r.level || 'quick'}) finished in ${fmtDur(r.elapsed || 0)}.`) : null),
+      r.error ? h('div', { class: 'small', style: 'color:var(--bad)' }, `It stopped: ${r.message}`)
+        : r.stopped ? h('div', { class: 'small dim' }, r.message) : '',
+      (r.notes || []).length ? h('details', { style: 'margin-top:8px', open: !!(wasOpen || r.error || r.stopped) },
+        h('summary', { class: 'dim' }, `What ${r.done ? 'the last scan' : 'it'} found (${r.notes.length} notes)`), feed(r.notes)) : '',
+      s.visual_done && !p.running ? h('div', { class: 'toolbar', style: 'margin:12px 0 0' },
+        h('button', { onclick: () => show('film') }, 'Next: direct the film'),
+        h('span', { class: 'dim small' }, 'On the Film tab.')) : '');
+  }
+  drawFound();
+}
+
+// What is in the library, and how far each kind of scanning has got.
+function drawFound() {
+  const card = $('#scanFound');
   if (!card || !S.progress) return;
-  const { running, summary: s, log } = S.progress;
-  const bar = (done, pending) => h('div', { class: 'bar' }, h('i', { style: `width:${done + pending ? (100 * done) / (done + pending) : 0}%` }));
+  const s = S.progress.summary;
+  const bar = (done, total) => h('div', { class: 'bar' }, h('i', { style: `width:${total ? Math.min(100, (100 * done) / total) : 0}%` }));
   const stat = (value, label) => h('div', { class: 'stat' }, h('b', {}, value), h('span', { class: 'dim small' }, label));
   const failed = Object.values(s.failed || {}).reduce((a, b) => a + b, 0);
+  const files = s.videos + s.photos;
   card.replaceChildren(
-    h('h2', {}, 'Analysis'),
-    h('p', { class: 'dim small', style: 'margin-top:0' }, 'Reads dates, measures quality, finds faces and transcribes speech. It can be stopped and continued at any time.'),
-    h('div', { class: 'toolbar' },
-      running
-        ? h('button', { onclick: async () => { try { S.progress = await api('/api/run', { action: 'stop' }); } catch (err) { toast(err.message); } updateAnalysisCard(); updatePill(); } }, 'Stop')
-        : h('button', { class: 'primary', onclick: async () => { try { S.progress = await api('/api/run', { action: 'start' }); } catch (err) { toast(err.message); } updateAnalysisCard(); updatePill(); } },
-          s.visual_done ? 'Continue' : 'Go'),
-      h('span', { class: 'dim' }, running ? 'Working…' : (s.visual_pending || s.speech_pending ? 'Not finished' : (s.visual_done ? 'Up to date' : 'Not started')))),
-    h('div', { class: 'small dim' }, `Pictures and video: ${num(s.visual_done)} of ${num(s.visual_done + s.visual_pending)}`), bar(s.visual_done, s.visual_pending),
-    h('div', { class: 'small dim' }, `Speech: ${num(s.speech_done)} of ${num(s.speech_done + s.speech_pending)}`), bar(s.speech_done, s.speech_pending),
+    h('h2', {}, 'What is in the library'),
+    h('div', { class: 'small dim' }, `Pictures measured and faces found: ${num(s.visual_done)} of ${num(s.visual_done + s.visual_pending)}`), bar(s.visual_done, s.visual_done + s.visual_pending),
+    h('div', { class: 'small dim' }, `Speech transcribed: ${num(s.speech_done)} of ${num(s.speech_done + s.speech_pending)} recordings`), bar(s.speech_done, s.speech_done + s.speech_pending),
+    h('div', { class: 'small dim' }, `Watched by the vision model: ${num(s.described)} of ${num(files)} clips and photos`), bar(s.described, files),
+    h('div', { class: 'small dim' }, `Looked at closely: ${num(s.looked)} of ${num(s.videos)} videos`), bar(s.looked, s.videos),
     h('div', { class: 'stats' },
       stat(num(s.videos), 'videos'), stat(`${s.video_hours.toFixed(1)} h`, 'of video'), stat(num(s.photos), 'photos'),
-      stat(num(s.people), 'people groups'), stat(`${Math.round(s.speech_minutes)} min`, 'of speech'),
-      stat(num(s.duplicates), 'copies set aside'), stat(num(s.skipped), 'too small'), stat(num(s.unreadable + failed), 'unreadable')),
-    log && log.length ? h('pre', { class: 'log' }, log.join('\n')) : '');
+      stat(num(s.people), 'people'), stat(num(s.events), 'events'), stat(`${Math.round(s.speech_minutes)} min`, 'of speech'),
+      stat(num(s.duplicates), 'copies set aside'), stat(num(s.skipped), 'too small'), stat(num(s.unreadable + failed), 'unreadable')));
 }
 
 // ------------------------------------------------------------------ film
@@ -1223,26 +1311,6 @@ async function renderFilm() {
   pollSmart();
 }
 
-// Quick or deep. A quick scan makes a rough cut in about half an hour: it samples big videos at
-// their keyframes, has the vision model watch the most promising clip of each event, and the planner
-// read the most promising events. A deep scan does all of it, frame by frame: hours on a big library,
-// but the film catches more of what matters. What is done is remembered either way.
-function deepScan(set, save) {
-  const s = S.project.summary || {};
-  const left = Math.max(0, (s.videos || 0) - (s.looked || 0));
-  const secs = left * 20 + (s.quick_seconds || 0) * 0.11 + (s.describe_pending || 0) * 1.5;
-  const hours = secs / 3600;
-  const time = secs < 60 ? 'Everything has had its close look already.'
-    : hours < 1 ? `About ${Math.max(5, Math.round(hours * 60 / 5) * 5)} minutes more on a typical GPU.`
-    : `Roughly ${Math.max(1, Math.floor(hours * 0.7))} to ${Math.ceil(hours)} hours more on a typical GPU; it can run overnight.`;
-  return h('div', { class: 'field' },
-    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.deep_scan, onchange: e => save({ deep_scan: e.target.checked }).then(() => show('setup')) }),
-      ' Deep scan: look at everything, frame by frame'),
-    h('p', { class: 'dim small', style: 'margin:4px 0 0 24px' },
-      set.deep_scan
-        ? ['Every video is analysed frame by frame, every clip and photo is watched, every event is read, and each video gets a close look at the moments heard or seen in it (the first rip of the paper, the laugh that follows). ', time, ' What is done is remembered, so it can stop and carry on.']
-        : 'Off: a quick scan makes a rough cut in about half an hour. It samples videos every two seconds, has the vision model watch the most promising clip of each event, and looks closely only at the best moments. Tick this for the finished film; it builds on what the quick scan found.'));
-}
 
 // Who plans the film: a model on this computer (the default, nothing leaves it), or Claude or an
 // OpenAI model in the cloud, which read the words only: transcripts, descriptions written here, dates and your notes.
@@ -1467,7 +1535,7 @@ function drawFilm(page) {
   const cardSecs = (settings.start_card ? settings.start_card_seconds : 0) + (settings.end_card ? settings.end_card_seconds : 0);
   page.append(
     h('h2', {}, 'Film'),
-    h('p', { class: 'hint' }, 'Press Direct and the app watches every clip and photo, reads what was said, decides which days mattered, and cuts the film. ',
+    h('p', { class: 'hint' }, 'Press Direct and the planning model reads what the scan found (what each clip shows, what was said and by whom), decides which days mattered and why, and cuts the film. ',
       'It follows the length, mood and notes on the Project tab and the ranks on the People tab. Fine-tune the result on the Timeline tab.'),
     h('div', { class: 'card' }, h('h2', {}, 'Direct'),
       h('div', { id: 'smartBox' }),
@@ -1475,9 +1543,9 @@ function drawFilm(page) {
       settings.story && !(F.data.script && F.data.script.passages.length)
         ? h('p', { style: 'margin-bottom:0' }, h('b', {}, 'The story it sees: '), settings.story) : null),
     items.length ? h('p', { class: 'dim' }, `The film now: ${(stats.seconds / 60).toFixed(1)} minutes of shots${cardSecs ? ` plus ${cardSecs} seconds of title cards` : ''} · ${num(stats.items)} shots · ` +
-      `${pct('broll')} video over music · ${pct('talk')} speech · ${pct('photo')} photos`) : null);
+      `${pct('broll')} video over music · ${pct('talk')} speech · ${pct('photo')} photos`) : '');
   if (!items.length) {
-    page.append(emptyState('No film yet', 'Press “Direct the film” above. The first time, it watches everything, which takes a while; after that it is quick.'));
+    page.append(emptyState('No film yet', 'Scan the footage on the Scan tab, then press “Direct the film” above.'));
     return;
   }
   page.append(
@@ -1543,25 +1611,23 @@ function drawSmart(r) {
   const where = r.planner_elsewhere
     ? 'Clips and photos are watched on this computer. Planning sends text only (descriptions and transcripts, never pictures) to ' + (({ claude: 'Anthropic.', openai: 'OpenAI.' })[S.project.settings.planner_provider] || 'the service you configured.')
     : 'Everything runs on this computer.';
-  const facts = `${num(r.described)} of ${num(total)} clips and photos described · ${num(r.events)} events read · ${num(r.voices)} voices found`;
-  const steps = (r.stages || []).map(st => h('li', { class: st.state }, st.state === 'done' ? '✓ ' : st.state === 'now' ? '● ' : '○ ', st.label));
-  const feed = notes => h('ol', { class: 'feed', reversed: true }, ...[...(notes || [])].reverse().map(n => h('li', {}, n)));
+  const lastLevel = LEVELS.find(l => l.key === (r.scan || {}).level);  // the level the last scan ran at, if it ran from the Scan tab
+  const facts = `${lastLevel ? `From a ${lastLevel.name.toLowerCase()} scan` : 'Scanned so far'}: ${num(r.described)} of ${num(total)} clips and photos watched · ${num(r.looked || 0)} looked at closely · ${num(r.people || 0)} people · ${num(r.voices)} voices · ${num(r.events)} events read`;
   if (r.running) {
-    box.replaceChildren(
-      h('ul', { class: 'steps' }, ...steps),
-      h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(100 * (r.fraction || 0))}%` })),
-      h('div', {}, r.message || 'Working…', r.eta_seconds ? h('span', { class: 'dim' }, ` · ${fmtEta(r.eta_seconds)} left in this step`) : null,
-        r.elapsed ? h('span', { class: 'dim' }, ` · ${fmtDur(r.elapsed)} so far`) : null),
-      h('div', { class: 'toolbar', style: 'margin:10px 0 0' },
-        h('button', { onclick: async () => { try { await api('/api/smart', { action: 'stop' }); } catch (err) { toast(err.message); } pollSmart(); } }, 'Stop'),
-        h('span', { class: 'dim small' }, 'It can be stopped at any time and carries on from where it left off.')),
-      (r.notes || []).length ? h('div', {}, h('h3', { style: 'margin-top:14px' }, 'What it has decided so far'), feed(r.notes)) : '');
+    box.replaceChildren(...runView(r, 'What it has decided so far, and why',
+      async () => { try { await api('/api/smart', { action: 'stop' }); } catch (err) { toast(err.message); } pollSmart(); }));
     return;
   }
+  const sc = r.scan || {};
+  const toScan = h('button', { onclick: () => show('scan') }, 'Open the Scan tab');
+  const scanNote = sc.running ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'The scan is running. Direct once it has finished, so it can use everything the scan finds. ', toScan)
+    : sc.never ? h('div', { class: 'small', style: 'margin:0 0 8px' }, 'Nothing has been scanned yet. Direct decides from what the scan finds, so scan first. ', toScan)
+    : sc.files_left ? h('div', { class: 'small dim', style: 'margin:0 0 8px' }, `${num(sc.files_left)} scanning steps are still to do; Direct leaves those files out until they are scanned. `, toScan)
+    : '';
   const sum = r.summary;
-  box.replaceChildren(
+  box.replaceChildren(scanNote,
     h('div', { class: 'toolbar', style: 'margin:0 0 8px' },
-      h('button', { class: 'primary big', onclick: async () => {
+      h('button', { class: 'primary big', disabled: !!(sc.running || sc.never), onclick: async () => {
         try { drawSmart(await api('/api/smart', { action: 'start' })); F.smartRunning = true; } catch (err) { toast(err.message); }
         F.smartTimer = setTimeout(pollSmart, 1500);
       } }, r.events ? 'Direct the film again' : 'Direct the film'),
@@ -1570,8 +1636,8 @@ function drawSmart(r) {
     sum ? h('div', { class: 'summary' },
       h('div', {}, `Last time: ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots, from ${num(sum.events)} events, in ${fmtDur(r.elapsed || 0)}. ${num(sum.left_out)} events were left out as routine or empty.`),
       sum.headline && sum.headline.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Headline events: '), sum.headline.join(' · ')) : null,
-      h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `Everything it decided (${(r.notes || []).length} notes)`), feed(r.notes))) : '',
-    h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Watching a whole year for the first time takes a few hours; directing again afterwards takes minutes. `,
+      h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `Everything it decided, and why (${(r.notes || []).length} notes)`), feed(r.notes))) : '',
+    h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Reading a whole year for the first time takes a while; directing again afterwards is quick, as unchanged events are remembered. `,
       `Models: ${r.vision_model} to watch, ${r.planner_model} to plan. `,
       h('a', { class: 'link', title: 'Chooses shots by sharpness, steadiness, faces and clear speech, without the models', onclick: async () => {
         try { F.data = await api('/api/edit/build', {}); } catch (err) { toast(err.message); return; }
@@ -2190,7 +2256,7 @@ $('#tabs').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (b) show(b.dataset.view);
 });
-$('#pill').addEventListener('click', () => show('setup'));
+$('#pill').addEventListener('click', () => show('scan'));
 $('#quit').addEventListener('click', quitApp);
 
 (async function boot() {
