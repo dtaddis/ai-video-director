@@ -852,7 +852,8 @@ async function renderPhotos() {
   page.append(
     h('h2', {}, 'Photo highlights'),
     h('p', { class: 'hint' }, 'The best few photos from each day, week, month or year: five a month makes a calendar. ',
-      'The outlined photos are the app\'s picks; the dimmer ones are runners-up. Click any photo to choose it yourself: ',
+      'Every moment is here in the order it was taken, shown by its best photo; the outlined ones are the app\'s picks. ',
+      'Photos taken a few seconds apart count as one moment: open “+ similar” to see the rest of it. Click any photo to choose it yourself: ',
       'once you choose in a period, only your choices count there. Screenshots, documents and forwarded pictures are left out.'),
     h('div', { class: 'toolbar' },
       h('label', { class: 'dim' }, 'The best ',
@@ -875,9 +876,11 @@ async function renderPhotos() {
   const count = () => {
     let n = 0;
     for (const g of page.querySelectorAll('.cgrid')) n += g.querySelectorAll('.tile.chosen').length || g.querySelectorAll('.tile.pick').length;
-    total.textContent = `${num(n)} photos will be copied`;
+    total.textContent = `${num(n)} ${n === 1 ? 'photo' : 'photos'} will be copied`;
   };
+  let unwatched = 0;
   for (const period of data.periods) {
+    unwatched += period.photos - (period.watched || 0);
     const list = period.items.map(i => S.byId.get(i.id)).filter(Boolean);
     const grid = h('div', { class: 'cgrid' });
     const paint = () => {  // your choices outrank the automatic picks within a period
@@ -885,9 +888,21 @@ async function renderPhotos() {
       grid.classList.toggle('decided', any);
     };
     for (const item of period.items) {
-      const tile = h('div', { class: `tile ${item.chosen ? 'chosen' : ''} ${item.pick ? 'pick' : 'runner'}`, title: 'Click to choose it yourself' },
+      // The best photo of each moment is always shown, and so is anything picked or chosen; the rest of a moment opens on request.
+      const always = item.lead || item.pick || item.chosen;
+      const more = item.lead && item.similar
+        ? h('button', { class: 'similar', title: 'Show the other photos taken at this moment', onclick: e => {
+          e.stopPropagation();
+          const open = !grid.classList.contains(`open-${item.moment}`);
+          grid.classList.toggle(`open-${item.moment}`, open);
+          for (const t of grid.querySelectorAll(`.tile[data-moment="${item.moment}"]:not(.always)`)) t.hidden = !open;
+          e.target.textContent = open ? 'Hide similar' : `+ ${item.similar} similar`;
+        } }, `+ ${item.similar} similar`) : null;
+      const tile = h('div', { class: `tile ${item.chosen ? 'chosen' : ''} ${item.pick ? 'pick' : 'runner'} ${always ? 'always' : 'alike'}`,
+        title: 'Click to choose it yourself', hidden: !always, dataset: { moment: item.moment } },
         h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.id}`, alt: '', loading: 'lazy' }),
         h('span', { class: 'state' }, item.chosen ? 'Chosen' : 'Pick'),
+        more,
         h('div', { class: 'acts' }, h('button', { onclick: e => {
           e.stopPropagation();
           openLightbox(list, Math.max(0, list.findIndex(it => it.id === item.id)));
@@ -904,8 +919,13 @@ async function renderPhotos() {
     }
     paint();
     page.append(h('section', { class: 'month' },
-      h('div', { class: 'mhead' }, h('h2', {}, period.label), h('span', { class: 'dim small' }, `${num(period.photos)} photos to choose from`)),
+      h('div', { class: 'mhead' }, h('h2', {}, period.label), h('span', { class: 'dim small' }, `${num(period.photos)} photos at ${num(period.moments)} moments`)),
       grid));
+  }
+  if (unwatched > 50) {  // without the vision model's opinion, photos are ranked on sharpness, exposure and faces alone
+    page.querySelector('.hint').after(h('p', { class: 'dim small' },
+      `${num(unwatched)} photos have not been watched by the vision model yet, so they are ranked on sharpness, exposure and faces alone. `,
+      'A Standard scan watches every photo and ranks them better. ', h('a', { class: 'link', onclick: () => show('scan') }, 'Open the Scan tab')));
   }
   count();
 }

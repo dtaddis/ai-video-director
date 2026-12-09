@@ -181,6 +181,40 @@ def test_photo_highlights_per_period_and_export(client, tmp_path):
     assert client.get("/api/highlights").json()["period"] == "year"
 
 
+def test_a_burst_of_photos_is_one_moment(tmp_path):
+    """Six shots of the same pose in a minute are one moment: one pick, the rest a click away,
+    and a photo taken later that day is still there to choose, however it ranks."""
+    from datetime import datetime
+
+    from avd import highlights
+
+    src = tmp_path / "source"
+    src.mkdir()
+    for k in range(6):  # a burst, seconds apart
+        make_photo(src / f"BURST_{k}.jpg", 7, size=(3000, 4000), exif_date=f"2026:12:05 11:40:{10 * k:02d}")
+    make_photo(src / "EARLIER.jpg", 3, size=(1500, 2000), exif_date="2026:12:05 09:30:00")
+    make_photo(src / "LATER.jpg", 5, size=(1500, 2000), exif_date="2026:12:08 16:00:00")
+    proj = Project(root=tmp_path / "p", name="P", sources=[str(src)])
+    proj.settings["workers"] = 1
+    con = db.connect(proj.db_path)
+    ingest(con, proj.sources)
+    pipeline.run_visual(proj, con, faces=False)
+    times = [datetime(2026, 12, 5, 11, 40, s) for s in (0, 30, 59)] + [datetime(2026, 12, 5, 11, 46), datetime(2026, 12, 5, 11, 47)]
+    assert highlights.moments(times) == [0, 0, 0, 1, 1]
+    span = [datetime(2026, 12, 5, 11, 0) + (datetime(2026, 1, 1, 0, 1) - datetime(2026, 1, 1)) * k for k in range(15)]
+    assert max(highlights.moments(span)) == 1  # a minute apart for a quarter of an hour: split at ten minutes
+
+    (dec,) = highlights.suggest(con, 3, "month")
+    assert dec["photos"] == 8 and dec["moments"] == 3
+    burst = [i for i in dec["items"] if i["moment"] == dec["items"][1]["moment"]]
+    assert len(burst) == 6 and sum(i["lead"] for i in burst) == 1 and all(i["similar"] == 5 for i in burst)
+    assert sum(i["pick"] for i in burst) == 1  # however well the burst scores, one of it while there are other moments
+    assert all(i["pick"] for i in dec["items"] if i["lead"])  # every moment is offered and, with so few, picked
+    assert [i["t"] for i in dec["items"]] == sorted(i["t"] for i in dec["items"])  # in the order they were taken
+    (dec,) = highlights.suggest(con, 5, "month")
+    assert sum(i["pick"] for i in dec["items"]) == 5  # short on moments: the full count still, from the best of what is left
+
+
 def test_projects_and_sources(client, tmp_path):
     extra = tmp_path / "more"
     extra.mkdir()

@@ -18,6 +18,22 @@ from . import db, people, understand
 
 PERIODS = ("day", "week", "month", "year")
 NOT_PHOTOS = {"screenshot", "document", "forwarded_or_meme", "screen_recording"}
+# Photos taken close together are one moment (a burst, a pose taken five times): the choice
+# shows the best of each and keeps the rest one click away, and only one of each is picked.
+MOMENT_GAP = 120     # seconds between photos that still belong to the same moment
+MOMENT_SPAN = 600    # but a moment is never longer than this, so a busy afternoon is not one moment
+
+
+def moments(times: list[datetime]) -> list[int]:
+    """For photos in time order, the moment each belongs to (0, 1, 2, ...)."""
+    out, start, last, n = [], None, None, -1
+    for t in times:
+        if last is None or (t - last).total_seconds() > MOMENT_GAP or (t - start).total_seconds() > MOMENT_SPAN:
+            n += 1
+            start = t
+        out.append(n)
+        last = t
+    return out
 
 
 def period_of(captured_at: str, period: str) -> tuple[str, str]:
@@ -34,8 +50,9 @@ def period_of(captured_at: str, period: str) -> tuple[str, str]:
 
 
 def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> list[dict]:
-    """For each period: the automatic picks (the best `count`, varied), a few runners-up to
-    swap in, and anything you chose yourself."""
+    """For each period, every photo that could be chosen, in time order and grouped into moments:
+    the best of each moment leads it, the automatic picks (the best `count`, one per moment and
+    spread over the days) are marked, and so is anything you chose yourself."""
     period = period if period in PERIODS else "month"
     rows = con.execute(
         f"""SELECT m.id, m.captured_at, m.width, m.height, m.origin, m.choice, m.calendar, v.sharpness, v.brightness,
@@ -84,26 +101,42 @@ def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> l
     per_day = {"day": count, "week": 2, "month": 2, "year": 1}[period]
     for key in sorted(groups):
         g = groups[key]
+        g["all"].sort(key=lambda sr: sr[1]["captured_at"])
+        moment_of = dict(zip((r["id"] for _, r in g["all"]), moments([datetime.fromisoformat(r["captured_at"]) for _, r in g["all"]])))
         ranked = sorted(g["all"], key=lambda sr: -sr[0])
-        picks, days, times = [], {}, []
-        for score, r in ranked:  # the best, but not several of one moment or too many of one day
+        lead: dict[int, int] = {}  # moment -> its best photo
+        for score, r in ranked:
+            lead.setdefault(moment_of[r["id"]], r["id"])
+        picks, days, taken = [], {}, set()
+        for score, r in ranked:  # the best, one of each moment, and not too many of one day
             if len(picks) >= count:
                 break
-            when, day = datetime.fromisoformat(r["captured_at"]), r["captured_at"][:10]
-            if days.get(day, 0) >= per_day or any(abs(when - t) < timedelta(minutes=10) for t in times):
+            day, m = r["captured_at"][:10], moment_of[r["id"]]
+            if days.get(day, 0) >= per_day or m in taken:
                 continue
             picks.append(r["id"])
             days[day] = days.get(day, 0) + 1
-            times.append(when)
-        for score, r in ranked:  # a period short on variety still gets its full count
+            taken.add(m)
+        for score, r in ranked:  # a period short on days still gets one of each moment before any repeats
+            if len(picks) >= count:
+                break
+            if r["id"] not in picks and moment_of[r["id"]] not in taken:
+                picks.append(r["id"])
+                taken.add(moment_of[r["id"]])
+        for score, r in ranked:  # and a period short on moments still gets its full count
             if len(picks) >= count:
                 break
             if r["id"] not in picks:
                 picks.append(r["id"])
-        shown = set(picks) | {r["id"] for _, r in ranked[: count + 7]} | {r["id"] for _, r in ranked if r["calendar"]}
+        size = {}
+        for m in moment_of.values():
+            size[m] = size.get(m, 0) + 1
         items = [{"id": r["id"], "t": r["captured_at"], "thumb": r["thumb"], "score": round(score, 2),
-                  "pick": r["id"] in picks, "chosen": bool(r["calendar"])} for score, r in ranked if r["id"] in shown]
-        out.append({"key": key, "label": g["label"], "photos": len(ranked), "items": items})
+                  "pick": r["id"] in picks, "chosen": bool(r["calendar"]), "moment": moment_of[r["id"]],
+                  "lead": lead[moment_of[r["id"]]] == r["id"], "similar": size[moment_of[r["id"]]] - 1}
+                 for score, r in g["all"]]
+        out.append({"key": key, "label": g["label"], "photos": len(items), "moments": len(lead), "items": items,
+                    "watched": sum(1 for _, r in g["all"] if r["id"] in described)})
     return out
 
 

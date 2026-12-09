@@ -146,7 +146,12 @@ a.link { color: var(--accent); cursor: pointer; text-decoration: underline; }
 .cgrid:not(.film) .tile .state { display: none; }
 .cgrid:not(.film) .tile.pick .state, .cgrid:not(.film) .tile.chosen .state { display: inline; }
 .cgrid:not(.film) .tile.pick .state { background: var(--gold); color: #1b1108; }
-.cgrid:not(.film) .tile.runner:not(.chosen) img { opacity: .5; }
+.cgrid:not(.film) .tile.runner:not(.chosen) img { opacity: .8; }
+.cgrid:not(.film) .tile.alike:not(.chosen) img { opacity: .55; }
+.cgrid .tile[hidden] { display: none; }
+.cgrid .tile .similar { position: absolute; right: 5px; bottom: 5px; font-size: 11px; padding: 2px 7px; border-radius: 4px;
+  background: rgba(0, 0, 0, .72); color: #fff; border: 1px solid rgba(255, 255, 255, .25); }
+.cgrid .tile .similar:hover { background: rgba(0, 0, 0, .9); }
 .cgrid.decided .tile.pick:not(.chosen) { outline-color: transparent; }
 .cgrid.decided .tile.pick:not(.chosen) .state { display: none; }
 .cgrid.decided .tile:not(.chosen) img { opacity: .4; }
