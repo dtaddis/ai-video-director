@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import socket
+import sys
 import webbrowser
 from pathlib import Path
 from typing import Annotated, Callable, Iterable, Optional
@@ -18,6 +19,20 @@ from .runlock import RunLock
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Turn a year of family photos and videos into a highlights film, entirely on this computer.")
+
+
+def utf8_output() -> None:
+    """Write everything as UTF-8. On Windows, output sent to a log file (as the app does for a
+    scan, Direct or a render) is otherwise in the old Windows-1252 encoding, and one name or
+    model with a character outside it (an α, an emoji) stops the whole run."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass  # replaced by something that cannot be reconfigured, such as a test's capture
+
+
+utf8_output()
 console = Console()
 ProjectOpt = Annotated[Optional[Path], typer.Option("--project", "-p", help="Project folder (default: the only one under ./projects).")]
 STAGES = ("visual", "speech", "people", "events")  # the first steps of a scan, which "analyze" can also run one by one

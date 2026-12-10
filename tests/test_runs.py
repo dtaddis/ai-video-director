@@ -92,3 +92,19 @@ def test_direct_refuses_before_a_scan(film, monkeypatch):  # noqa: F811
     assert r.exit_code == 1
     st = json.loads((proj.root / "output" / "direct.json").read_text(encoding="utf-8"))
     assert st["error"] and "Scan the footage first" in st["message"]
+
+
+def test_output_to_a_log_file_takes_any_character(tmp_path):
+    """The app sends a run's output to a log file; on Windows that used to mean Windows-1252,
+    and a model or person's name with an α in it stopped Direct."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    log = tmp_path / "run.log"
+    with open(log, "w", encoding="utf-8") as out:
+        done = subprocess.run([sys.executable, "-c", "from avd.cli import console; console.print('Director (qwen-α 🎬): 3 events')"],
+                              stdout=out, stderr=subprocess.STDOUT, env=env, timeout=120)
+    assert done.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
+    assert "qwen-α 🎬" in log.read_text(encoding="utf-8")
