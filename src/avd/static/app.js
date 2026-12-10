@@ -94,6 +94,13 @@ function applyState(st) {
   $('#projectName').textContent = S.project ? S.project.name : '';
   if (S.project) S.progress = { ...(S.progress || {}), running: S.project.running, summary: S.project.summary };
   updatePill();
+  updateTabs();
+}
+
+// The Photos tab is there only when photo highlights are turned on, near the bottom of the Project tab.
+const photosOn = () => !!(S.project && S.project.settings.photo_highlights);
+function updateTabs() {
+  $('#tabs button[data-view="photos"]').hidden = !photosOn();
 }
 
 async function loadLibrary() {
@@ -1168,7 +1175,11 @@ function renderSetup() {
       addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music'),
       level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
       level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
-      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')));
+      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Photo highlights'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.photo_highlights, onchange: e => save({ photo_highlights: e.target.checked }).then(updateTabs) }),
+        ' Pick out the best photos too'),
+      h('p', { class: 'dim small', style: 'margin-bottom:0' }, 'Adds a Photos tab with the best few photos of each day, week, month or year, ready to copy to a folder: five a month makes a calendar. It does not change the film.')));
   // Dropping folders and audio files. A web page is told a dropped item's name and contents but not where
   // it lives, so music is copied into the project and a folder is looked for near the ones already added.
   const dropzone = (id, handle) => {

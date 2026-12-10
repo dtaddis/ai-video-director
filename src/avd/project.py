@@ -70,7 +70,8 @@ DEFAULT_SETTINGS = {
     "codec": "h264",  # h264 | hevc | av1 | mpeg4
     "frame_rate": 30,  # 24 | 25 | 30 | 50 | 60
     "file": "",  # the .avdp file this project was last saved to or opened from
-    # Photo highlights: the best few photos from each period
+    # Photo highlights: the best few photos from each period. Off unless you turn it on; nothing in the film depends on it.
+    "photo_highlights": False,  # show the Photos tab
     "highlights_count": 5,
     "highlights_period": "month",  # day | week | month | year
     "highlights_moments": 20,  # how many moments of each period are offered to choose from, the best ones

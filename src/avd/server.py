@@ -167,6 +167,7 @@ class Settings(BaseModel):
     end_text: str | None = None
     end_card_photo: bool | None = None
     end_photo: int | None = None
+    photo_highlights: bool | None = None  # show the Photos tab
     highlights_count: int | None = None
     highlights_period: str | None = None
     highlights_moments: int | None = None

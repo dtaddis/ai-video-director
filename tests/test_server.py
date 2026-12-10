@@ -293,6 +293,18 @@ def test_quit_closes_the_app_and_says_what_carries_on(client):
     assert closed == [True]  # told the server to stop, after answering
 
 
+def test_photo_highlights_are_off_until_turned_on(client, tmp_path):
+    assert client.get("/api/state").json()["project"]["settings"]["photo_highlights"] is False
+    assert client.post("/api/settings", json={"photo_highlights": True}).json()["photo_highlights"] is True
+    cfg = tmp_path / "projects" / "test" / "project.json"
+    assert Project.load(cfg.parent).settings["photo_highlights"] is True
+    # A project from before it was optional opens with it off.
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    data["settings"].pop("photo_highlights")
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    assert Project.load(cfg.parent).settings["photo_highlights"] is False
+
+
 def test_scan_level_is_a_project_setting_with_estimates(client, tmp_path):
     assert client.get("/api/state").json()["project"]["summary"]["looked"] == 0
     assert client.get("/api/state").json()["project"]["settings"]["scan_level"] == "quick"
