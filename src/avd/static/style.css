@@ -21,10 +21,11 @@ h2 { font-size: 17px; margin: 0 0 4px; } h3 { font-size: 14px; margin: 0; }
 
 .top { display: flex; align-items: center; gap: 16px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); flex: none; }
 .brand { display: flex; align-items: center; gap: 8px; flex: none; }
-.brand .mark { width: 30px; height: 30px; }
-.brand .word { height: 19px; }
-/* Spans the cards' column so the logo centres over them, not over the whole window. */
-.hero { display: block; width: 100%; max-width: 860px; height: min(260px, 32vh); object-fit: contain; margin-bottom: 18px; }
+.brand { gap: 6px; }
+.brand .mark { width: 22px; height: 22px; }
+.brand .word { height: 13px; }
+/* The wide logo spans the cards' column below it. */
+.hero { display: block; width: 100%; max-width: 860px; height: auto; margin-bottom: 14px; }
 .project { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30vw; }
 #tabs { display: flex; gap: 4px; margin-right: auto; }
 #tabs button { border-color: transparent; background: none; }
