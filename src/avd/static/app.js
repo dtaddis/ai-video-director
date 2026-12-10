@@ -850,16 +850,22 @@ async function renderPhotos() {
   page.append(
     h('h2', {}, 'Photo highlights'),
     h('p', { class: 'hint' }, 'The best few photos from each day, week, month or year: five a month makes a calendar. ',
-      'Every moment is here in the order it was taken, shown by its best photo; the outlined ones are the app\'s picks. ',
-      'Photos taken a few seconds apart count as one moment: open “+ similar” to see the rest of it. Click any photo to choose it yourself: ',
-      'once you choose in a period, only your choices count there. Screenshots, documents and forwarded pictures are left out.'),
+      'The best moments of each are here in the order they were taken, each shown by its best photo; the gold ones are the app\'s picks. ',
+      'Moments are ranked on how good the photo is and how warm, funny or interesting the vision model found it, and kept varied, so one party does not fill the list. ',
+      'Photos taken a few seconds apart count as one moment: open “+ similar” to see the rest of it. ',
+      'Click any photo to turn it on or off: what is on is copied, however many that is. Screenshots, documents and forwarded pictures are left out. ',
+      'A month you want nothing from can be left out: that is for the photos only, and its videos still go in the film.'),
     h('div', { class: 'toolbar' },
-      h('label', { class: 'dim' }, 'The best ',
-        h('input', { type: 'number', min: 1, max: 50, value: data.count, style: 'width:64px', 'aria-label': 'How many photos',
+      h('label', { class: 'dim' }, 'Pick the best ',
+        h('input', { type: 'number', min: 1, max: 50, value: data.count, style: 'width:64px', 'aria-label': 'How many photos to pick',
           onchange: e => reload({ count: Math.max(1, +e.target.value || 1) }) }),
         ' photos of each ',
         h('select', { 'aria-label': 'Period', onchange: e => reload({ period: e.target.value }) },
-          ...['day', 'week', 'month', 'year'].map(v => h('option', { value: v, selected: data.period === v }, v)))),
+          ...['day', 'week', 'month', 'year'].map(v => h('option', { value: v, selected: data.period === v }, v))),
+        ' from its best ',
+        h('input', { type: 'number', min: 1, max: 999, value: data.moments, style: 'width:64px', 'aria-label': 'How many moments to show',
+          onchange: e => reload({ moments: Math.max(1, +e.target.value || 20) }) }),
+        ' moments'),
       h('button', { class: 'primary', onclick: async () => {
         try {
           const r = await api('/api/highlights/export', {});
@@ -872,8 +878,7 @@ async function renderPhotos() {
     return;
   }
   const count = () => {
-    let n = 0;
-    for (const g of page.querySelectorAll('.cgrid')) n += g.querySelectorAll('.tile.chosen').length || g.querySelectorAll('.tile.pick').length;
+    const n = page.querySelectorAll('.cgrid .tile.on').length;
     total.textContent = `${num(n)} ${n === 1 ? 'photo' : 'photos'} will be copied`;
   };
   let unwatched = 0;
@@ -881,13 +886,11 @@ async function renderPhotos() {
     unwatched += period.photos - (period.watched || 0);
     const list = period.items.map(i => S.byId.get(i.id)).filter(Boolean);
     const grid = h('div', { class: 'cgrid' });
-    const paint = () => {  // your choices outrank the automatic picks within a period
-      const any = !!grid.querySelector('.tile.chosen');
-      grid.classList.toggle('decided', any);
-    };
+    // What a photo says it is: on as the app picked it, on because you chose it, or a pick you turned off.
+    const label = (pick, on) => on ? (pick ? 'Pick' : 'Chosen') : (pick ? 'Off' : '');
     for (const item of period.items) {
-      // The best photo of each moment is always shown, and so is anything picked or chosen; the rest of a moment opens on request.
-      const always = item.lead || item.pick || item.chosen;
+      // The best photo of each moment is always shown, and so is anything picked or on; the rest of a moment opens on request.
+      const always = item.lead || item.pick || item.on;
       const more = item.lead && item.similar
         ? h('button', { class: 'similar', title: 'Show the other photos taken at this moment', onclick: e => {
           e.stopPropagation();
@@ -896,28 +899,38 @@ async function renderPhotos() {
           for (const t of grid.querySelectorAll(`.tile[data-moment="${item.moment}"]:not(.always)`)) t.hidden = !open;
           e.target.textContent = open ? 'Hide similar' : `+ ${item.similar} similar`;
         } }, `+ ${item.similar} similar`) : null;
-      const tile = h('div', { class: `tile ${item.chosen ? 'chosen' : ''} ${item.pick ? 'pick' : 'runner'} ${always ? 'always' : 'alike'}`,
-        title: 'Click to choose it yourself', hidden: !always, dataset: { moment: item.moment } },
+      const tile = h('div', { class: `tile ${item.on ? 'on' : ''} ${item.pick ? 'pick' : 'runner'} ${always ? 'always' : 'alike'}`,
+        title: 'Click to turn it on or off', hidden: !always, dataset: { moment: item.moment } },
         h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.id}`, alt: '', loading: 'lazy' }),
-        h('span', { class: 'state' }, item.chosen ? 'Chosen' : 'Pick'),
+        h('span', { class: 'state' }, label(item.pick, item.on)),
         more,
         h('div', { class: 'acts' }, h('button', { onclick: e => {
           e.stopPropagation();
           openLightbox(list, Math.max(0, list.findIndex(it => it.id === item.id)));
         } }, 'View')));
       tile.addEventListener('click', async () => {
-        const on = !tile.classList.contains('chosen');
-        try { await api('/api/highlights', { ids: [item.id], on }); } catch (err) { toast(err.message); return; }
-        tile.classList.toggle('chosen', on);
-        tile.querySelector('.state').textContent = on ? 'Chosen' : 'Pick';
-        paint();
+        const on = !tile.classList.contains('on');
+        try { await api('/api/highlights', { ids: [item.id], on, pick: item.pick }); } catch (err) { toast(err.message); return; }
+        tile.classList.toggle('on', on);
+        tile.querySelector('.state').textContent = label(item.pick, on);
         count();
       });
       grid.append(tile);
     }
-    paint();
+    const leave = h('button', { class: 'small', onclick: async () => {
+      try { await api('/api/highlights/skip', { key: period.key, skip: !period.skipped }); } catch (err) { toast(err.message); return; }
+      show('photos');
+    } }, period.skipped ? 'Put it back' : `Leave this ${data.period} out`);
+    if (period.skipped) {
+      page.append(h('section', { class: 'month skipped' },
+        h('div', { class: 'mhead' }, h('h2', {}, period.label), h('span', { class: 'dim small' }, `left out of the photo highlights · ${num(period.photos)} photos`), leave)));
+      continue;
+    }
+    const sum = period.shown < period.moments
+      ? `the best ${num(period.shown)} of ${num(period.moments)} moments · ${num(period.photos)} photos in all`
+      : `${num(period.photos)} photos at ${num(period.moments)} moments`;
     page.append(h('section', { class: 'month' },
-      h('div', { class: 'mhead' }, h('h2', {}, period.label), h('span', { class: 'dim small' }, `${num(period.photos)} photos at ${num(period.moments)} moments`)),
+      h('div', { class: 'mhead' }, h('h2', {}, period.label), h('span', { class: 'dim small' }, sum), leave),
       grid));
   }
   if (unwatched > 50) {  // without the vision model's opinion, photos are ranked on sharpness, exposure and faces alone
@@ -2268,9 +2281,10 @@ function drawTimeline(page) {
 
 // ------------------------------------------------------------------ start
 
+let tabClicked = false;  // a tab clicked while the library is still loading is kept once it has loaded
 $('#tabs').addEventListener('click', e => {
   const b = e.target.closest('button');
-  if (b) show(b.dataset.view);
+  if (b) { tabClicked = true; show(b.dataset.view); }
 });
 $('#pill').addEventListener('click', () => show('scan'));
 $('#quit').addEventListener('click', quitApp);
@@ -2283,6 +2297,6 @@ $('#quit').addEventListener('click', quitApp);
     view.append(emptyState('Could not reach the app', err.message));
     return;
   }
-  show(S.project && S.items.length ? 'library' : 'setup');
+  show(tabClicked ? S.view : S.project && S.items.length ? 'library' : 'setup');
   setInterval(poll, 4000);
 })();

@@ -173,15 +173,31 @@ def test_photo_highlights_per_period_and_export(client, tmp_path):
     assert len(list((out / "2026-07 July 2026").glob("*.jpg"))) == 1 and (out / "2026-08 August 2026" / "DSC_0003.jpg").is_file()
     assert client.post("/api/highlights/export", json={"folder": str(out)}).json()["copied"] == 0  # no duplicates on repeat
 
-    # Choosing a photo yourself replaces the automatic pick for that period.
+    # Turning a photo on adds it to the automatic pick; turning the pick off leaves only yours.
     july = one["periods"][0]["items"]
+    pick = next(i["id"] for i in july if i["pick"])
     other = next(i["id"] for i in july if not i["pick"])
     client.post("/api/highlights", json={"ids": [other], "on": True})
     again = client.get("/api/highlights").json()["periods"][0]["items"]
-    assert next(i for i in again if i["id"] == other)["chosen"] is True
+    assert [(i["on"], i["mine"]) for i in again if i["id"] in (pick, other)] == [(True, 0), (True, 1)][:: 1 if pick < other else -1]
     out2 = tmp_path / "highlights2"
     client.post("/api/highlights/export", json={"folder": str(out2)})
-    assert len(list((out2 / "2026-07 July 2026").glob("*.jpg"))) == 1
+    assert len(list((out2 / "2026-07 July 2026").glob("*.jpg"))) == 2
+    client.post("/api/highlights", json={"ids": [pick], "on": False, "pick": True})
+    again = {i["id"]: i for i in client.get("/api/highlights").json()["periods"][0]["items"]}
+    assert (again[pick]["on"], again[pick]["mine"], again[other]["on"]) == (False, -1, True)
+    client.post("/api/highlights", json={"ids": [pick], "on": True, "pick": True})  # back to the app's own pick
+    assert {i["id"]: i for i in client.get("/api/highlights").json()["periods"][0]["items"]}[pick]["mine"] == 0
+
+    # A month can be left out altogether: nothing from it is on or copied, until it is put back.
+    client.post("/api/highlights/skip", json={"key": "2026-07", "skip": True})
+    july = client.get("/api/highlights").json()["periods"][0]
+    assert july["skipped"] and not any(i["on"] for i in july["items"])
+    out3 = tmp_path / "highlights3"
+    assert client.post("/api/highlights/export", json={"folder": str(out3)}).json()["periods"] == 1
+    assert not (out3 / "2026-07 July 2026").exists() and (out3 / "2026-08 August 2026").is_dir()
+    client.post("/api/highlights/skip", json={"key": "2026-07", "skip": False})
+    assert not client.get("/api/highlights").json()["periods"][0]["skipped"]
 
     # Other periods group differently; the choice is remembered with the project.
     assert len(client.get("/api/highlights", params={"period": "day"}).json()["periods"]) == 2
@@ -221,6 +237,27 @@ def test_a_burst_of_photos_is_one_moment(tmp_path):
     assert [i["t"] for i in dec["items"]] == sorted(i["t"] for i in dec["items"])  # in the order they were taken
     (dec,) = highlights.suggest(con, 5, "month")
     assert sum(i["pick"] for i in dec["items"]) == 5  # short on moments: the full count still, from the best of what is left
+
+    # Only the best moments are offered when asked, and always any moment with a photo that is on.
+    (dec,) = highlights.suggest(con, 1, "month", shown=2)
+    assert (dec["moments"], dec["shown"], len({i["moment"] for i in dec["items"]})) == (3, 2, 2)
+    (every,) = highlights.suggest(con, 1, "month")
+    left_out = next(i["id"] for i in every["items"] if i["moment"] not in {j["moment"] for j in dec["items"]})
+    con.execute("UPDATE media SET calendar = 1 WHERE id = ?", (left_out,))
+    (dec,) = highlights.suggest(con, 1, "month", shown=1)  # one asked for, but the pick and yours are both on
+    assert dec["shown"] == 2 and next(i for i in dec["items"] if i["id"] == left_out)["on"]
+
+
+def test_the_best_moments_are_varied():
+    """A second birthday-cake moment gives way to a different scene that scores a little lower."""
+    from avd import highlights
+
+    cake = highlights.words("Robin blows out the candles on a birthday cake") | {"#1"}
+    a = {"moment": 0, "score": 1.0, "day": "2026-12-05", "marks": cake}
+    b = {"moment": 1, "score": 0.95, "day": "2026-12-05", "marks": cake | {"cheers"}}
+    c = {"moment": 2, "score": 0.85, "day": "2026-12-12", "marks": highlights.words("Sam sledging down a snowy hill") | {"#2"}}
+    assert [m["moment"] for m in highlights.varied([a, b, c], 2)] == [0, 2, 1]
+    assert highlights.likeness(a, a) == 1.0 and highlights.likeness(a, c) == 0.0
 
 
 def test_projects_and_sources(client, tmp_path):

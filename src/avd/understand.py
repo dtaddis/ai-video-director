@@ -42,7 +42,12 @@ SYSTEM = (
     "game screen, including video-game footage and clips taken from films, cartoons or programmes. document: a photographed page, letter, form, "
     "receipt or label, where text is the subject. forwarded_or_meme: a joke image, advert, viral clip or anything made by "
     "strangers to be passed around. other: none of these. When kind is screenshot, screen_recording, document or "
-    "forwarded_or_meme, interest must be 1."
+    "forwarded_or_meme, interest must be 1.\n"
+    "For photos, also score 'feeling' and 'humour' from 1 to 5, as strictly. feeling: how warm, tender or moving it is: "
+    "1 = none (a view, an object), 2 = a friendly but ordinary pose, 3 = some warmth (a cuddle, a proud smile), "
+    "4 = clearly loving or touching, 5 = a picture the family would treasure for ever (a newborn held for the first "
+    "time, a grandparent's embrace). humour: how funny or playful: 1 = not at all, which is most photos, 3 = playful "
+    "(a pulled face, dressing up), 5 = laugh-out-loud (a mishap, a perfectly timed reaction)."
 )
 
 CLIP_SCHEMA = llm.obj(
@@ -60,6 +65,8 @@ PHOTO_SCHEMA = llm.obj(
     occasion={"type": "string", "description": "The occasion if there clearly is one, otherwise 'none'."},
     kind={"type": "string", "enum": PHOTO_KINDS},
     interest={"type": "integer", "minimum": 1, "maximum": 5},
+    feeling={"type": "integer", "minimum": 1, "maximum": 5, "description": "How warm, tender or moving it is."},
+    humour={"type": "integer", "minimum": 1, "maximum": 5, "description": "How funny or playful it is."},
 )
 
 
@@ -184,6 +191,9 @@ def describe(ep: llm.Endpoint, job: dict) -> dict:
     try:
         data = llm.chat(ep, SYSTEM, job["text"], images=job["images"], schema=job["schema"], max_tokens=400, num_ctx=8192)
         data["interest"] = int(min(5, max(1, data.get("interest", 3))))
+        for key in ("feeling", "humour"):
+            if key in data:
+                data[key] = int(min(5, max(1, data[key])))
         return {"media_id": job["media_id"], "t0": job["t0"], "t1": job["t1"], "data": data}
     except Exception as exc:
         return {"media_id": job["media_id"], "t0": job["t0"], "t1": job["t1"], "error": f"{type(exc).__name__}: {exc}"[:300]}
@@ -216,6 +226,8 @@ def for_media(con: sqlite3.Connection) -> dict[int, dict]:
             "kind": max({c.get("kind", "other") for c in chunks}, key=lambda k: sum(c.get("kind") == k for c in chunks)),
             "occasion": occasions[0] if occasions else None,
             "activity": best.get("activity"),
+            "feeling": max((c["feeling"] for c in chunks if "feeling" in c), default=None),
+            "humour": max((c["humour"] for c in chunks if "humour" in c), default=None),
             "parts": chunks,
         }
         out[mid]["junk"] = out[mid]["kind"] in JUNK and out[mid]["interest"] <= 2 and mid not in known

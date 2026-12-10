@@ -62,6 +62,17 @@ class Flag(BaseModel):
     on: bool
 
 
+class HighlightSkip(BaseModel):
+    key: str  # the period, as /api/highlights names it
+    skip: bool
+
+
+class HighlightToggle(BaseModel):
+    ids: list[int]
+    on: bool
+    pick: bool = False  # whether the app picked these itself: turning a pick back on just returns it to the app
+
+
 class Trim(BaseModel):
     id: int
     trim_in: float | None = None
@@ -158,6 +169,7 @@ class Settings(BaseModel):
     end_photo: int | None = None
     highlights_count: int | None = None
     highlights_period: str | None = None
+    highlights_moments: int | None = None
     frame_rate: int | None = None
     photo_share: float | None = None
     speech_share: float | None = None
@@ -906,26 +918,42 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     # ---------------------------------------------------------------- photo highlights
 
     @app.get("/api/highlights")
-    def get_highlights(count: int | None = None, period: str | None = None):
+    def get_highlights(count: int | None = None, period: str | None = None, moments: int | None = None):
         p = proj()
-        if count or period:  # remember the choice with the project
+        if count or period or moments:  # remember the choice with the project
             if count:
                 p.settings["highlights_count"] = max(1, min(int(count), 50))
             if period in highlights.PERIODS:
                 p.settings["highlights_period"] = period
+            if moments:
+                p.settings["highlights_moments"] = max(1, min(int(moments), 999))
             p.save()
         c = con()
-        out = highlights.suggest(c, int(p.settings["highlights_count"]), p.settings["highlights_period"])
+        shown = int(p.settings.get("highlights_moments") or 20)
+        out = highlights.suggest(c, int(p.settings["highlights_count"]), p.settings["highlights_period"], shown,
+                                 set(p.settings.get("highlights_skip") or ()))
         c.close()
-        return {"periods": out, "count": p.settings["highlights_count"], "period": p.settings["highlights_period"]}
+        return {"periods": out, "count": p.settings["highlights_count"], "period": p.settings["highlights_period"], "moments": shown}
 
     @app.post("/api/highlights")
-    def choose_highlights(body: Flag):
+    def choose_highlights(body: HighlightToggle):
+        """Turn photos on or off over the automatic picks: 1 on, -1 off, 0 back to what the app picked."""
         c = con()
-        c.executemany("UPDATE media SET calendar = ? WHERE id = ?", [(int(body.on), i) for i in body.ids])
+        value = 0 if body.on == body.pick else (1 if body.on else -1)
+        c.executemany("UPDATE media SET calendar = ? WHERE id = ?", [(value, i) for i in body.ids])
         c.commit()
         c.close()
         return {"updated": len(body.ids)}
+
+    @app.post("/api/highlights/skip")
+    def skip_highlights(body: HighlightSkip):
+        """Leave a whole period out of the photo highlights, or put it back. The film is not affected."""
+        p = proj()
+        mark = f"{p.settings['highlights_period']}:{body.key}"
+        left_out = [k for k in (p.settings.get("highlights_skip") or []) if k != mark]
+        p.settings["highlights_skip"] = left_out + [mark] if body.skip else left_out
+        p.save()
+        return {"skipped": body.skip}
 
     @app.post("/api/highlights/export")
     def export_highlights(body: ExportRequest):
@@ -933,7 +961,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         p = proj()
         dest = Path(body.folder.strip().strip('"')) if body.folder else p.root / "photo-highlights"
         c = con()
-        out = highlights.export(c, dest, int(p.settings["highlights_count"]), p.settings["highlights_period"])
+        out = highlights.export(c, dest, int(p.settings["highlights_count"]), p.settings["highlights_period"],
+                                set(p.settings.get("highlights_skip") or ()))
         c.close()
         return out
 
@@ -1219,6 +1248,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     p.settings[key] = max(limits[key][0], min(float(value), limits[key][1]))
             elif key == "highlights_count":
                 p.settings[key] = max(1, min(int(value or 1), 50))
+            elif key == "highlights_moments":
+                p.settings[key] = max(1, min(int(value or 20), 999))
             else:
                 p.settings[key] = value
         if p.settings["date_from"] and p.settings["date_to"] and p.settings["date_from"] > p.settings["date_to"]:

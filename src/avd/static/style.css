@@ -140,28 +140,28 @@ a.link { color: var(--accent); cursor: pointer; text-decoration: underline; }
 .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
 .month { margin-bottom: 26px; }
 .month .mhead { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.month .mhead button { margin-left: auto; }
+.month.skipped h2 { color: var(--dim); }
 .cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--gap); }
-.cgrid .tile.chosen { outline-color: var(--accent); }
-.cgrid:not(.film) .tile.pick { outline-color: var(--gold); }
+.cgrid:not(.film) .tile.on { outline-color: var(--accent); }
+.cgrid:not(.film) .tile.on.pick { outline-color: var(--gold); }
 .cgrid:not(.film) .tile .state { display: none; }
-.cgrid:not(.film) .tile.pick .state, .cgrid:not(.film) .tile.chosen .state { display: inline; }
-.cgrid:not(.film) .tile.pick .state { background: var(--gold); color: #1b1108; }
-.cgrid:not(.film) .tile.runner:not(.chosen) img { opacity: .8; }
-.cgrid:not(.film) .tile.alike:not(.chosen) img { opacity: .55; }
+.cgrid:not(.film) .tile.on .state, .cgrid:not(.film) .tile.pick .state { display: inline; }
+.cgrid:not(.film) .tile.on .state { background: var(--accent); color: #1b1108; }
+.cgrid:not(.film) .tile.on.pick .state { background: var(--gold); color: #1b1108; }
+.cgrid:not(.film) .tile:not(.on) img { opacity: .8; }
+.cgrid:not(.film) .tile.alike:not(.on) img { opacity: .55; }
+.cgrid:not(.film) .tile.pick:not(.on) img { opacity: .4; }
 .cgrid .tile[hidden] { display: none; }
 .cgrid .tile .similar { position: absolute; right: 5px; bottom: 5px; font-size: 11px; padding: 2px 7px; border-radius: 4px;
   background: rgba(0, 0, 0, .72); color: #fff; border: 1px solid rgba(255, 255, 255, .25); }
 .cgrid .tile .similar:hover { background: rgba(0, 0, 0, .9); }
-.cgrid.decided .tile.pick:not(.chosen) { outline-color: transparent; }
-.cgrid.decided .tile.pick:not(.chosen) .state { display: none; }
-.cgrid.decided .tile:not(.chosen) img { opacity: .4; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 4px 16px; }
 .grid2 select { width: 100%; color: var(--ink); font-size: 14px; }
 .check { display: flex; align-items: center; gap: 6px; color: var(--ink); font-size: 14px; cursor: pointer; }
 .check input { width: 16px; height: 16px; accent-color: var(--accent); }
 .cardrow { display: grid; gap: 6px; margin-top: 12px; }
 input[type=date] { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; color: var(--ink); font: inherit; color-scheme: dark; }
-.cgrid .tile.chosen .state { background: var(--accent); color: #1b1108; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; max-width: 860px; }
 .card h2 { margin-bottom: 10px; }
 .plist { display: grid; gap: 5px; margin: 0 0 10px; padding: 0; list-style: none; }

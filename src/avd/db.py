@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS media (
     missing INTEGER DEFAULT 0,
     error TEXT,
     choice TEXT,                     -- your decision: 'pin' (must use) | 'exclude' (never use) | NULL
-    calendar INTEGER DEFAULT 0,      -- chosen for the printed calendar
+    calendar INTEGER DEFAULT 0,      -- photo highlights: 1 turned on, -1 turned off, 0 as the app picks
     trim_in REAL,                    -- the part of a video you want used, in seconds
     trim_out REAL
 );

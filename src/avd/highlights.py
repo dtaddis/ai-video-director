@@ -22,6 +22,42 @@ NOT_PHOTOS = {"screenshot", "document", "forwarded_or_meme", "screen_recording"}
 # shows the best of each and keeps the rest one click away, and only one of each is picked.
 MOMENT_GAP = 120     # seconds between photos that still belong to the same moment
 MOMENT_SPAN = 600    # but a moment is never longer than this, so a busy afternoon is not one moment
+# When moments are ranked, one too like those already ahead of it (the same people, the same
+# kind of scene, the same day) gives way, so the best few are varied rather than ten of one party.
+LIKENESS = 0.35
+STOP = set("""the and with her his their they them its into onto from that this there while near next some
+other photo picture image shows showing taken holding wearing stands standing sits sitting looks looking front
+behind side small large young little each both one two three four group""".split())
+
+
+def words(text: str) -> set[str]:
+    """The telling words of a description, for comparing two moments."""
+    return {w for w in "".join(ch if ch.isalnum() else " " for ch in text.lower()).split() if len(w) > 2 and w not in STOP}
+
+
+def likeness(a: dict, b: dict) -> float:
+    """How alike two moments are, 0 to 1: what the vision model said of them and who is in them,
+    and a little for being on the same day."""
+    union = a["marks"] | b["marks"]
+    shared = len(a["marks"] & b["marks"]) / len(union) if union else 0.0
+    return 0.75 * shared + 0.25 * (a["day"] == b["day"])
+
+
+def varied(moments: list[dict], wanted: int) -> list[dict]:
+    """The moments best first, where each next one is the best remaining after it loses ground for
+    looking like those already ahead of it. Only the top of the list needs the care: past `wanted`
+    times three, the rest follow in plain score order."""
+    pool = sorted(moments, key=lambda m: -m["score"])
+    head, tail = pool[:max(30, 3 * wanted)], pool[max(30, 3 * wanted):]
+    out: list[dict] = []
+    closest = [0.0] * len(head)
+    while head:
+        k = max(range(len(head)), key=lambda i: head[i]["score"] - LIKENESS * closest[i])
+        best = head.pop(k)
+        closest.pop(k)
+        out.append(best)
+        closest = [max(c, likeness(m, best)) for c, m in zip(closest, head)]
+    return out + tail
 
 
 def moments(times: list[datetime]) -> list[int]:
@@ -49,10 +85,14 @@ def period_of(captured_at: str, period: str) -> tuple[str, str]:
     return when.strftime("%Y-%m"), when.strftime("%B %Y")
 
 
-def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> list[dict]:
-    """For each period, every photo that could be chosen, in time order and grouped into moments:
-    the best of each moment leads it, the automatic picks (the best `count`, one per moment and
-    spread over the days) are marked, and so is anything you chose yourself."""
+def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month", shown: int | None = None,
+            skip: set[str] | frozenset[str] = frozenset()) -> list[dict]:
+    """For each period, the photos that could be chosen, in time order and grouped into moments:
+    the best of each moment leads it, and the automatic picks (the best `count`, one per moment
+    and spread over the days) are marked. Your own say on a photo (media.calendar: 1 on, -1 off,
+    0 none) is laid over the picks, so `on` is what goes out. With `shown`, only that many moments
+    of each period are offered (the best ones), and always any moment with a photo that is on.
+    A period named in `skip` (as 'month:2025-12') is left out: nothing in it is on."""
     period = period if period in PERIODS else "month"
     rows = con.execute(
         f"""SELECT m.id, m.captured_at, m.width, m.height, m.origin, m.choice, m.calendar, v.sharpness, v.brightness,
@@ -64,11 +104,14 @@ def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> l
     if not rows:
         return []
     faces: dict[int, list[tuple[float, float]]] = {}
+    who_in: dict[int, set[str]] = {}  # the people in each photo, as marks for comparing moments
     for f in con.execute(
-        "SELECT f.media_id, f.h, f.embedding IS NOT NULL AS known, p.tier, p.name, p.hidden FROM faces f "
+        "SELECT f.media_id, f.h, f.person_id, f.embedding IS NOT NULL AS known, p.tier, p.name, p.hidden FROM faces f "
         "LEFT JOIN people p ON p.id = f.person_id JOIN media m ON m.id = f.media_id WHERE m.kind = 'photo'"
     ):
         faces.setdefault(f["media_id"], []).append((f["h"] or 0.0, people.weight(f["tier"], f["name"], f["hidden"], bool(f["known"]))))
+        if f["person_id"] is not None:
+            who_in[f["media_id"]] = who_in.get(f["media_id"], set()) | {f"#{f['person_id']}"}
     described = understand.for_media(con)
 
     # Sharpness varies wildly with subject matter, so use its rank rather than its value.
@@ -78,12 +121,15 @@ def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> l
     groups: dict[str, dict] = {}
     for r, sharp_rank in zip(rows, rank):
         info = described.get(r["id"])
-        if info and info["kind"] in NOT_PHOTOS and not r["calendar"] and r["choice"] != "pin":
+        if info and info["kind"] in NOT_PHOTOS and r["calendar"] != 1 and r["choice"] != "pin":
             continue
         seen = faces.get(r["id"], [])
         who = max((w for _, w in seen), default=0.0)
         score = 0.3 * float(sharp_rank) + 0.35 * who
         score += 0.35 * (info["interest"] / 5 if info else 0.6)
+        # Warmth or a laugh, as the vision model saw it, lifts a photo; an older description without them counts as neutral.
+        heart = max(info.get("feeling") or 0, info.get("humour") or 0) if info else 0
+        score += 0.1 * (heart - 3) if heart else 0.0
         if seen and 0.08 <= max(h for h, _ in seen) <= 0.6:
             score += 0.1  # someone is a comfortable size in the frame
         megapixels = (r["width"] or 0) * (r["height"] or 0) / 1e6
@@ -107,22 +153,30 @@ def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> l
         lead: dict[int, int] = {}  # moment -> its best photo
         for score, r in ranked:
             lead.setdefault(moment_of[r["id"]], r["id"])
+        info_of = {r["id"]: (score, r) for score, r in g["all"]}
+        marks: dict[int, set[str]] = {}  # moment -> what was said of it and who is in it
+        for pid, m in moment_of.items():
+            said = described.get(pid) or {}
+            marks.setdefault(m, set()).update(words(f"{said.get('summary') or ''} {said.get('occasion') or ''}"), who_in.get(pid, ()))
+        order = varied([{"moment": m, "lead": pid, "score": info_of[pid][0], "day": info_of[pid][1]["captured_at"][:10], "marks": marks[m]}
+                        for m, pid in lead.items()], max(count, shown or 0))
         picks, days, taken = [], {}, set()
-        for score, r in ranked:  # the best, one of each moment, and not too many of one day
+        for mo in order:  # the best moments, varied, one photo of each, and not too many of one day
             if len(picks) >= count:
                 break
-            day, m = r["captured_at"][:10], moment_of[r["id"]]
-            if days.get(day, 0) >= per_day or m in taken:
+            r = info_of[mo["lead"]][1]
+            day = r["captured_at"][:10]
+            if days.get(day, 0) >= per_day:
                 continue
             picks.append(r["id"])
             days[day] = days.get(day, 0) + 1
-            taken.add(m)
-        for score, r in ranked:  # a period short on days still gets one of each moment before any repeats
+            taken.add(mo["moment"])
+        for mo in order:  # a period short on days still gets one of each moment before any repeats
             if len(picks) >= count:
                 break
-            if r["id"] not in picks and moment_of[r["id"]] not in taken:
-                picks.append(r["id"])
-                taken.add(moment_of[r["id"]])
+            if mo["moment"] not in taken:
+                picks.append(mo["lead"])
+                taken.add(mo["moment"])
         for score, r in ranked:  # and a period short on moments still gets its full count
             if len(picks) >= count:
                 break
@@ -131,27 +185,33 @@ def suggest(con: sqlite3.Connection, count: int = 5, period: str = "month") -> l
         size = {}
         for m in moment_of.values():
             size[m] = size.get(m, 0) + 1
-        items = [{"id": r["id"], "t": r["captured_at"], "thumb": r["thumb"], "score": round(score, 2),
-                  "pick": r["id"] in picks, "chosen": bool(r["calendar"]), "moment": moment_of[r["id"]],
-                  "lead": lead[moment_of[r["id"]]] == r["id"], "similar": size[moment_of[r["id"]]] - 1}
-                 for score, r in g["all"]]
-        out.append({"key": key, "label": g["label"], "photos": len(items), "moments": len(lead), "items": items,
+        skipped = f"{period}:{key}" in skip
+        items = []
+        for score, r in g["all"]:
+            mine = r["calendar"] or 0
+            pick = r["id"] in picks
+            items.append({"id": r["id"], "t": r["captured_at"], "thumb": r["thumb"], "score": round(score, 2),
+                          "pick": pick, "mine": mine, "on": not skipped and (mine == 1 or (pick and mine != -1)), "moment": moment_of[r["id"]],
+                          "lead": lead[moment_of[r["id"]]] == r["id"], "similar": size[moment_of[r["id"]]] - 1})
+        keep = {i["moment"] for i in items if i["on"]}  # a moment with something going out is always offered
+        for mo in order:  # then the best moments left, varied
+            if shown is not None and len(keep) >= shown:
+                break
+            keep.add(mo["moment"])
+        out.append({"key": key, "label": g["label"], "skipped": skipped, "photos": len(items), "moments": len(lead), "shown": len(keep),
+                    "items": [i for i in items if i["moment"] in keep],
                     "watched": sum(1 for _, r in g["all"] if r["id"] in described)})
     return out
 
 
 def selected(periods: list[dict]) -> dict[str, list[int]]:
-    """What goes out for each period: your own choices if you made any there, otherwise the automatic picks."""
-    out = {}
-    for p in periods:
-        chosen = [i["id"] for i in p["items"] if i["chosen"]]
-        out[p["key"]] = chosen or [i["id"] for i in p["items"] if i["pick"]]
-    return out
+    """What goes out for each period: the automatic picks you left on, and the photos you turned on."""
+    return {p["key"]: [i["id"] for i in p["items"] if i["on"]] for p in periods}
 
 
-def export(con: sqlite3.Connection, dest: Path, count: int, period: str) -> dict:
+def export(con: sqlite3.Connection, dest: Path, count: int, period: str, skip: set[str] | frozenset[str] = frozenset()) -> dict:
     """Copy the highlights into one folder per period. Originals are never moved or changed."""
-    periods = suggest(con, count, period)
+    periods = [p for p in suggest(con, count, period, skip=skip) if not p["skipped"]]
     labels = {p["key"]: p["label"] for p in periods}
     copied = total = 0
     for key, ids in selected(periods).items():
