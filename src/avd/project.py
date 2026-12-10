@@ -75,6 +75,7 @@ DEFAULT_SETTINGS = {
     "highlights_period": "month",  # day | week | month | year
     "highlights_moments": 20,  # how many moments of each period are offered to choose from, the best ones
     "highlights_skip": [],  # periods left out of the photo highlights, as 'month:2025-12'
+    "highlights_folder": "",  # where the photo highlights were last copied to
 }
 
 

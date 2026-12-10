@@ -49,7 +49,7 @@ class PathChange(BaseModel):
 
 
 class Pick(BaseModel):
-    kind: str  # 'folder' | 'audio'
+    kind: str  # 'folder' | 'save' | 'project' | 'audio' | 'highlights'
 
 
 class Choice(BaseModel):
@@ -513,6 +513,11 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     "filetypes=[('AI Video Director project', '*.avdp')]); print(p)")
         elif body.kind == "project":
             code = "p = filedialog.askopenfilename(title='Open a project file', filetypes=[('AI Video Director project', '*.avdp')]); print(p)"
+        elif body.kind == "highlights":  # where to copy the photo highlights: opens where they went last time
+            p = state["project"]
+            start = str((p.settings.get("highlights_folder") or p.root) if p else Path.home())
+            code = (f"p = filedialog.askdirectory(title='Choose where to copy the photo highlights', initialdir={start!r}, mustexist=False);"
+                    " print(p)")
         elif body.kind == "audio":
             code = ("ps = filedialog.askopenfilenames(title='Choose music tracks', filetypes=[('Audio', '*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus *.wma')]);"
                     " print('\\n'.join(ps))")
@@ -960,6 +965,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         """Copy the highlights into one folder per period. Originals are never moved or changed."""
         p = proj()
         dest = Path(body.folder.strip().strip('"')) if body.folder else p.root / "photo-highlights"
+        if body.folder:  # the chooser opens here next time
+            p.settings["highlights_folder"] = str(dest)
+            p.save()
         c = con()
         out = highlights.export(c, dest, int(p.settings["highlights_count"]), p.settings["highlights_period"],
                                 set(p.settings.get("highlights_skip") or ()))

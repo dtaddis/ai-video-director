@@ -868,10 +868,13 @@ async function renderPhotos() {
         ' moments'),
       h('button', { class: 'primary', onclick: async () => {
         try {
-          const r = await api('/api/highlights/export', {});
-          toast(`Copied ${r.copied} new of ${r.chosen} photos into ${r.folder}`);
+          const [folder] = (await api('/api/pick', { kind: 'highlights' })).paths;
+          if (!folder) return;  // the chooser was closed: nothing is copied
+          toast('Copying the highlights…');
+          const r = await api('/api/highlights/export', { folder });
+          toast(`Copied ${r.copied} new of ${r.chosen} photos into ${r.folder}, one folder for each ${data.period}`);
         } catch (err) { toast(err.message); }
-      } }, 'Copy the highlights to a folder'),
+      } }, 'Copy the highlights to a folder…'),
       total));
   if (!data.periods.length) {
     page.append(emptyState('No photos to choose from yet', 'Highlights appear here once the scan (on the Scan tab) has looked at your photos.'));

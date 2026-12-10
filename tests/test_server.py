@@ -172,6 +172,7 @@ def test_photo_highlights_per_period_and_export(client, tmp_path):
     assert (result["chosen"], result["copied"], result["periods"]) == (2, 2, 2)
     assert len(list((out / "2026-07 July 2026").glob("*.jpg"))) == 1 and (out / "2026-08 August 2026" / "DSC_0003.jpg").is_file()
     assert client.post("/api/highlights/export", json={"folder": str(out)}).json()["copied"] == 0  # no duplicates on repeat
+    assert Project.load(tmp_path / "projects" / "test").settings["highlights_folder"] == str(out)  # the chooser opens there next time
 
     # Turning a photo on adds it to the automatic pick; turning the pick off leaves only yours.
     july = one["periods"][0]["items"]
