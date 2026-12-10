@@ -971,7 +971,7 @@ function addRow(placeholder, pickLabel, kind, endpoint) {
 }
 
 function renderSetup() {
-  const page = h('div', { class: 'page' });
+  const page = h('div', { class: 'page' }, h('img', { class: 'hero', src: 'img/logo.png', alt: 'AVD - AI Video Director' }));
   view.append(page);
   const nameInput = h('input', { type: 'text', placeholder: 'e.g. Family Video 2026' });
   const create = () => nameInput.value.trim() && act(async () => {

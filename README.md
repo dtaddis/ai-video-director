@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/avd-logo.png" alt="AVD - AI Video Director" width="420">
+</p>
+
 # AI Video Director (AVD)
 
 Point it at a year of family photos and videos, give it your music, and it directs a highlights film:
