@@ -1,7 +1,10 @@
 """Turn the edit into a film: a timeline, a music bed, optional title cards, and the rendered file."""
 from __future__ import annotations
 
+import functools
+import os
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -41,6 +44,8 @@ class Shot:
     # (where in this shot it starts, and for how long, in frames).
     covers: list = field(default_factory=list)
     quiet: bool = False  # its own sound would cut someone off: only the music plays
+    own_sound: bool = False  # you asked for only its own sound: at full level, with the music faded out
+    mixed: bool = False  # video over music whose own sound is heard with the music (see edit.mixed_ids); otherwise muted
 
 
 # ---------------------------------------------------------------- output choices
@@ -97,9 +102,9 @@ def available_codecs() -> dict[str, str]:
     return out
 
 
-def card_text(proj: Project, which: str) -> str:
+def card_text(proj: Project, which: str, settings: dict | None = None) -> str:
     """The message on a title card: yours, or the default built from the project's name."""
-    text = (proj.settings.get(f"{which}_text") or "").strip()
+    text = ((settings or proj.settings).get(f"{which}_text") or "").strip()
     if text:
         return text
     return f"Welcome to {proj.name}" if which == "start" else f"Thanks for watching {proj.name}"
@@ -118,6 +123,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "start", size)), 0.0, n, at))
         at += n
     quiet = edit.quiet_ids(con, rows)
+    mixed = edit.mixed_ids(con, rows, proj.settings, quiet)
     cover_media = {}
     wanted = {cv["media_id"] for r in rows for cv in edit.covers_of(r)}
     if wanted:
@@ -136,7 +142,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
                            "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length})
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
                           r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"],
-                          covers=covers, quiet=r["id"] in quiet))
+                          covers=covers, quiet=r["id"] in quiet and not r["own_sound"], own_sound=bool(r["own_sound"]), mixed=r["id"] in mixed))
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
@@ -148,10 +154,58 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
 
 # ---------------------------------------------------------------- title cards
 
+# Fonts made of symbols and icons rather than letters: no use for a message.
+_NOT_LETTERS = ("symbol", "wingdings", "webdings", "marlett", "mdl2", "fluent icons", "emoji", "mt extra", "holomdl", "dingbat")
+
+
+def _font_dirs() -> list[Path]:
+    home = Path.home()
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR", "C:/Windows")
+        local = os.environ.get("LOCALAPPDATA", str(home / "AppData/Local"))
+        return [Path(windir) / "Fonts", Path(local) / "Microsoft/Windows/Fonts"]
+    if sys.platform == "darwin":
+        return [Path("/System/Library/Fonts"), Path("/Library/Fonts"), home / "Library/Fonts"]
+    return [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), home / ".local/share/fonts", home / ".fonts"]
+
+
+@functools.lru_cache(maxsize=1)
+def installed_fonts() -> tuple[dict, ...]:
+    """The fonts on this computer that can write a title card: each with its file, family and
+    style, and a label to show. Read once; restart the app to see fonts installed since."""
+    from PIL import ImageFont
+
+    found: dict[str, dict] = {}
+    for folder in _font_dirs():
+        if not folder.is_dir():
+            continue
+        for path in folder.rglob("*"):
+            if path.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                continue
+            try:
+                family, style = ImageFont.truetype(str(path), 12).getname()
+            except Exception:
+                continue
+            family, style = (family or path.stem).strip(), (style or "Regular").strip()
+            if any(word in family.lower() for word in _NOT_LETTERS):
+                continue
+            label = family if style.lower() in ("regular", "normal", "book", "roman") else f"{family} {style}"
+            found.setdefault(label.lower(), {"path": str(path), "family": family, "style": style, "label": label})
+    return tuple(sorted(found.values(), key=lambda f: f["label"].lower()))
+
+
+def font_file(path: str | None) -> str | None:
+    """`path` if it is one of the installed fonts, otherwise None (the default)."""
+    if not path:
+        return None
+    wanted = os.path.normcase(os.path.abspath(path))
+    return next((f["path"] for f in installed_fonts() if os.path.normcase(os.path.abspath(f["path"])) == wanted), None)
+
+
 def _font(settings: dict, size: int):
     from PIL import ImageFont
 
-    wanted = [settings.get("end_font")] if settings.get("end_font") else []
+    wanted = [settings.get("card_font")] if settings.get("card_font") else []
     for name in wanted + FONTS:
         for base in ("", "C:/Windows/Fonts/", "/System/Library/Fonts/Supplemental/", "/usr/share/fonts/truetype/dejavu/"):
             try:
@@ -189,16 +243,27 @@ def pick_end_photo(con: sqlite3.Connection, settings: dict) -> str | None:
 
 
 def card_image(con: sqlite3.Connection, proj: Project, out_dir: Path, which: str, size: tuple[int, int]) -> Path:
+    """A title card, saved as a picture for the film."""
+    card = card_picture(con, proj, which, size)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"card-{which}.png"
+    card.save(path)
+    return path
+
+
+def card_picture(con: sqlite3.Connection, proj: Project, which: str, size: tuple[int, int], settings: dict | None = None):
     """A title card: your message in white script on black. The closing card can also
-    carry a photo, with the first line of the message above it and the rest below."""
+    carry a photo, with the first line of the message above it and the rest below.
+    `settings` stand in for the project's, to preview a change before it is made."""
     from PIL import Image, ImageDraw, ImageOps
 
     from .ingest import _register_heif
 
+    settings = settings or proj.settings
     w, h = size
     card = Image.new("RGB", size, (0, 0, 0))
     draw = ImageDraw.Draw(card)
-    lines = [line.strip() for line in card_text(proj, which).splitlines() if line.strip()]
+    lines = [line.strip() for line in card_text(proj, which, settings).splitlines() if line.strip()]
     spacing = w * 0.006
     scale = 0.055 if min(w, h) == h else 0.035
 
@@ -206,13 +271,13 @@ def card_image(con: sqlite3.Connection, proj: Project, out_dir: Path, which: str
         """The largest font, up to the usual size, at which the line fits the card."""
         size_px = int(max(w, h) * scale if w < h else h * 0.055)
         while size_px > 10:
-            font = _font(proj.settings, size_px)
+            font = _font(settings, size_px)
             if sum(draw.textlength(ch, font=font) for ch in text) + spacing * (len(text) - 1) <= w * 0.88:
                 return font, size_px
             size_px = int(size_px * 0.9)
-        return _font(proj.settings, 10), 10
+        return _font(settings, 10), 10
 
-    photo = pick_end_photo(con, proj.settings) if which == "end" and proj.settings.get("end_card_photo") else None
+    photo = pick_end_photo(con, settings) if which == "end" and settings.get("end_card_photo") else None
     if photo and Path(photo).is_file():
         _register_heif()
         with Image.open(photo) as im:
@@ -233,35 +298,49 @@ def card_image(con: sqlite3.Connection, proj: Project, out_dir: Path, which: str
         for text, (font, px) in zip(lines, sized):
             _spaced_text(draw, w / 2, y, text, font, spacing)
             y += px * 1.6
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"card-{which}.png"
-    card.save(path)
-    return path
+    return card
 
 
 # ---------------------------------------------------------------- sound
+
+def _joined(spans: list[tuple[float, float]], gap: float) -> list[tuple[float, float]]:
+    """Stretches of time, with any closer together than `gap` seconds joined into one."""
+    out: list[list[float]] = []
+    for t0, t1 in sorted(spans):
+        if out and t0 - out[-1][1] < gap:
+            out[-1][1] = max(out[-1][1], t1)
+        else:
+            out.append([t0, t1])
+    return [(a, b) for a, b in out]
+
 
 def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Returns (full mix, music bed alone), both (n, 2) float32 at 48 kHz.
 
     Levels are set by ear-style targets rather than fixed gains, because phone speech is
     often 15 dB quieter than mastered music. Speech is brought up to its target, the music
-    sits at its own lower target and dips well beneath whenever someone is speaking, and
-    other video keeps only a trace of its own sound."""
+    sits at its own lower target and dips well beneath whenever someone is speaking (and fades out
+    altogether under a shot you asked to hear on its own). Some other video keeps its own sound at a
+    steady level mixed with the music (mixed_share, at broll_gain_db); the rest plays muted."""
     fps = int(proj.settings["frame_rate"])
     st = proj.settings
     n = int(round(total_frames / fps * audio.SR))
     clips = np.zeros((n, 2), dtype=np.float32)
     talk: list[tuple[float, float]] = []
+    alone: list[tuple[float, float]] = []  # shots heard on their own, with no music
     for i, s in enumerate(shots):
         t0, t1 = s.start / fps, (s.start + s.frames) / fps
-        if s.role == "talk":
+        if s.own_sound and s.has_audio:
+            alone.append((t0, t1))
+        elif s.role == "talk":
             talk.append((t0, t1))
-        if s.has_audio and not s.quiet:
+        if s.has_audio and not s.quiet and (s.role == "talk" or s.own_sound or s.mixed):
             seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
-            if s.role == "talk":  # level all the way through: no word too quiet, no shriek too loud
+            if s.own_sound and s.role != "talk":  # a recital, a song: one steady gain keeps its loud and soft parts
+                gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_boost_db=12.0, max_cut_db=40.0)
+            elif s.role == "talk":  # level all the way through: no word too quiet, no shriek too loud
                 seg, gain = audio.level(seg, float(st["speech_db"])), 1.0
-            else:  # a trace of the clip's own sound under the music, at a steady level too
+            else:  # mixed with the music, at a steady level too
                 gain = audio.gain_to_reach(seg, float(st["speech_db"]) + float(st["broll_gain_db"]), max_boost_db=6.0, max_cut_db=40.0)
             nxt = shots[i + 1] if i + 1 < len(shots) else None
             seg = audio.fade_edges(seg, max(0.02, max(s.fade_in, s.xfade) / fps), max(0.02, max(s.fade_out, nxt.xfade if nxt else 0) / fps))
@@ -270,16 +349,13 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
             clips[a:a + len(seg)] += seg * gain
         if progress and i % 10 == 0:
             progress(0.15 * i / max(1, len(shots)), "Mixing sound")
-    merged: list[list[float]] = []
-    for t0, t1 in talk:  # speech moments close together share one dip
-        if merged and t0 - merged[-1][1] < 1.5:
-            merged[-1][1] = t1
-        else:
-            merged.append([t0, t1])
+    merged = _joined(talk, 1.5)  # speech moments close together share one dip
     bed = audio.music_bed(proj.music, n / audio.SR)
     if bed.any():
         bed *= audio.gain_to_reach(bed, float(st["music_db"]), max_boost_db=20.0)
     bed *= audio.gain_envelope(n, [(a, b) for a, b in merged], audio.db_to_gain(float(st["duck_db"])), ramp=0.5)[:, None]
+    # Shots heard on their own: the music fades out just before and back in just after.
+    bed *= audio.gain_envelope(n, _joined(alone, 3.0), 0.0, ramp=0.75)[:, None]
     fade = min(n // 2, 4 * audio.SR)
     if fade:
         bed[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]

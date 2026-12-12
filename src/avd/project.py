@@ -36,6 +36,7 @@ DEFAULT_SETTINGS = {
     # The film
     "target_minutes": 18.0,
     "speech_share": 0.22,  # how much of the film is people talking (music dips underneath)
+    "mixed_share": 0.25,  # how much is video with its own sound mixed with the music; the rest of the video plays muted under it
     "photo_share": 0.10,
     "photo_seconds": 2.5,
     "max_event_share": 0.10,  # no single day takes more than this much of the film
@@ -43,7 +44,7 @@ DEFAULT_SETTINGS = {
     "speech_db": -18.0,  # speech is brought up to about this level
     "music_db": -24.0,  # the music sits here, comfortably under speech
     "duck_db": -14.0,  # and dips this much further while someone is speaking
-    "broll_gain_db": -20.0,  # how much of a clip's own sound is kept under music-led video
+    "broll_gain_db": -6.0,  # how loud video mixed with music is, against speech: about as loud as the music
     # Transitions
     "event_fades": True,  # fade down and up around events that get a sequence
     "telling": "highlights",  # highlights: music-led, the best moments | story: told through what people say
@@ -62,7 +63,7 @@ DEFAULT_SETTINGS = {
     "end_card_seconds": 10.0,
     "end_card_photo": True,  # show a photo on the closing card
     "end_photo": None,  # media id; None = pick a group photo automatically
-    "end_font": None,  # path to a .ttf; None = a handwriting font if one is installed
+    "card_font": None,  # path to an installed font file, for both title cards; None = a handwriting font if one is installed
     # The finished file
     "resolution": "1080p",  # 480p | 720p | 1080p | 1440p | 4k
     "aspect": "16:9",  # 16:9 | 9:16 | 4:3 | 16:10 | 1:1 | 21:9
@@ -112,6 +113,8 @@ class Project:
         if "scan_level" not in stored and "deep_scan" in stored:  # from before there were levels: a ticked Deep scan stays deep
             stored["scan_level"] = "deep" if stored["deep_scan"] else "quick"
         stored.pop("deep_scan", None)
+        if "end_font" in stored:  # its old name, from when it was only for the closing card
+            stored.setdefault("card_font", stored.pop("end_font"))
         settings = {**DEFAULT_SETTINGS, **stored}
         return cls(root=root, name=data["name"], sources=data.get("sources", []), music=data.get("music", []), settings=settings)
 

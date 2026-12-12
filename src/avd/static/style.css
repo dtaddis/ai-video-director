@@ -226,6 +226,7 @@ button.big { font-size: 15px; padding: 8px 18px; }
 .tl-clip:hover .tl-h { background: rgba(255, 255, 255, .55); }
 .tl-music { top: 148px; height: 16px; background: #3d5a6c; border-radius: 4px; }
 .tl-music i { position: absolute; top: 0; height: 16px; background: var(--panel); opacity: .75; }
+.tl-music i.off { opacity: 1; background: var(--bg); }
 .tl-ruler { cursor: pointer; }
 .tl-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ff5a4f; z-index: 4; pointer-events: none; }
 .tl-playhead::before { content: ''; position: absolute; top: 0; left: -5px; border: 6px solid transparent; border-top: 8px solid #ff5a4f; }
@@ -278,3 +279,31 @@ ol.script button { margin-top: 4px; }
 table.considered { border-collapse: collapse; width: 100%; }
 table.considered td, table.considered th { text-align: left; padding: 3px 6px; vertical-align: top; border-top: 1px solid var(--line); }
 table.considered tr.chosen td { color: var(--ink); } table.considered tr:not(.chosen) td { color: var(--dim); }
+
+/* Title card font picker */
+.fonthead { margin: 18px 0 6px; font-size: 13px; font-weight: 600; }
+.fontpick { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+.fontside { display: grid; gap: 6px; width: 260px; flex: none; }
+.fontlist { height: 240px; overflow-y: auto; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); padding: 3px; }
+.fontrow { display: block; width: 100%; text-align: left; background: none; border: 1px solid transparent; border-radius: 5px; padding: 4px 8px;
+  font-size: 17px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fontrow:hover { background: var(--raised); }
+.fontrow.on { border-color: var(--accent); background: var(--raised); color: var(--ink); }
+.fontshow { display: grid; gap: 8px; flex: 1; min-width: 260px; max-width: 480px; }
+.cardpreview { width: 100%; max-height: 300px; object-fit: contain; background: #000; border: 1px solid var(--line); border-radius: 7px; }
+
+/* How the film sounds: the mix pie */
+.pie-wrap { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; color: var(--ink); font-size: 14px; }
+.pie-wrap > div { flex: 1; min-width: 280px; }
+.mixpie { width: 190px; height: 190px; flex: none; touch-action: none; user-select: none; }
+.mixpie .slice { stroke: var(--panel); stroke-width: 2; }
+.slice.talk, .sw.talk { fill: var(--accent); background: var(--accent); }
+.slice.mixed, .sw.mixed { fill: var(--gold); background: var(--gold); }
+.slice.muted, .sw.muted { fill: #3d5a6c; background: #3d5a6c; }
+.pie-handle { fill: #fff; stroke: var(--bg); stroke-width: 3; cursor: grab; }
+.pie-handle:active { cursor: grabbing; }
+.pie-handle:focus-visible { outline: none; stroke: var(--accent); stroke-width: 4; }
+.pie-legend { display: grid; gap: 6px; }
+.pie-row { display: grid; grid-template-columns: 14px 44px 1fr; gap: 8px; align-items: baseline; }
+.pie-row .sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.pie-row b { text-align: right; font-variant-numeric: tabular-nums; }

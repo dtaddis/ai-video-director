@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS edit_items (
     score REAL,
     manual INTEGER DEFAULT 0,        -- locked: you adjusted or locked it, so rebuilding the edit leaves it alone
     anchor TEXT,                     -- 'start' or 'end': it opens or closes the film whatever its date
-    order_at TEXT                    -- where you slid it to on the timeline: it sorts as if taken at this time
+    order_at TEXT,                   -- where you slid it to on the timeline: it sorts as if taken at this time
+    own_sound INTEGER DEFAULT 0      -- 1: only its own sound is heard, at full level, with the music faded out
 );
 CREATE TABLE IF NOT EXISTS edit_rejects (
     id INTEGER PRIMARY KEY,
@@ -202,6 +203,7 @@ MIGRATIONS = [
     ("people", "hidden", "INTEGER DEFAULT 0"),
     ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
     ("edit_items", "moment", "TEXT"),
+    ("edit_items", "own_sound", "INTEGER DEFAULT 0"),  # only its own sound, no music
     ("visual", "detail", "TEXT"),
     ("voices", "camera", "INTEGER DEFAULT 0"),  # 1: the person filming; heard, never seen
     ("media", "filmed_by", "TEXT"),  # who held the camera, when it was not the usual person  # 'quick' when only sampled at keyframes; a deep scan looks again  # what happens in the shot, beat by beat, when it was cut around a moment

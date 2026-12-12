@@ -1029,13 +1029,56 @@ function renderSetup() {
   const qualities = { low: 'Low: small file', medium: 'Medium', high: 'High: recommended', lossless: 'Lossless: very large' };
   const dateInput = key => h('input', { type: 'date', value: set[key] || '', 'aria-label': key === 'date_from' ? 'First date' : 'Last date',
     onchange: async e => { await save({ [key]: e.target.value }); try { applyState(await api('/api/state')); await loadLibrary(); } catch (err) { toast(err.message); } show('setup'); } });
+  // The title cards' font: a list of the fonts on this computer, each name written in its own font, and a
+  // picture of the card drawn the way the film will draw it. Pointing at a font tries it; clicking keeps it.
+  let previewWhich = 'start', previewFont = null, hoverTimer = 0;
+  const cardPreview = h('img', { class: 'cardpreview', alt: 'How the title card will look' });
+  const drawPreview = () => {
+    const q = new URLSearchParams({ which: previewWhich });
+    if (previewFont !== null) q.set('font', previewFont);
+    q.set('n', Date.now());
+    cardPreview.src = `/api/card-preview?${q}`;
+  };
+  const whichButtons = h('div', { class: 'toolbar', style: 'margin:0' });
+  const drawWhich = () => whichButtons.replaceChildren(...[['start', 'Opening card'], ['end', 'Closing card']].map(([w, t]) =>
+    h('button', { class: previewWhich === w ? 'on' : '', onclick: () => { previewWhich = w; drawWhich(); drawPreview(); } }, t)));
+  drawWhich();
+  const fontLook = f => {
+    const s = (f.style || '').toLowerCase();
+    const weight = /black|heavy/.test(s) ? 900 : /extrabold|ultrabold/.test(s) ? 800 : /semibold|demibold/.test(s) ? 600 : /bold/.test(s) ? 700
+      : /extralight|ultralight|thin/.test(s) ? 200 : /light/.test(s) ? 300 : /medium/.test(s) ? 500 : 400;
+    return `font-family:"${f.family.replace(/"/g, '')}";font-weight:${weight};font-style:${/italic|oblique/.test(s) ? 'italic' : 'normal'}`;
+  };
+  const fontSearch = h('input', { type: 'search', placeholder: 'Find a font', 'aria-label': 'Find a font', oninput: () => drawFonts() });
+  const fontList = h('div', { class: 'fontlist', role: 'listbox', 'aria-label': 'Title card font' }, h('div', { class: 'dim small', style: 'padding:8px' }, 'Looking for fonts…'));
+  const fontChosen = h('div', { class: 'dim small' });
+  const try_ = path => { clearTimeout(hoverTimer); hoverTimer = setTimeout(() => { previewFont = path; drawPreview(); }, 120); };
+  const drawFonts = () => {
+    const fonts = S.fonts || [];
+    const chosen = set.card_font || '';
+    const mine = fonts.find(f => f.path === chosen);
+    fontChosen.textContent = `Chosen: ${mine ? mine.label : 'the default handwriting font'}`;
+    const words = fontSearch.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = fonts.filter(f => words.every(w => f.label.toLowerCase().includes(w)));
+    const row = (path, label, look) => h('button', { class: `fontrow ${path === chosen ? 'on' : ''}`, role: 'option', 'aria-selected': path === chosen,
+      style: look, title: label, onmouseenter: () => try_(path), onfocus: () => try_(path),
+      onclick: async () => { clearTimeout(hoverTimer); await save({ card_font: path }); previewFont = null; drawFonts(); drawPreview(); } }, label);
+    fontList.replaceChildren(
+      ...(words.length ? [] : [row('', 'Default: a handwriting font', '')]),
+      ...shown.map(f => row(f.path, f.label, fontLook(f))),
+      ...(shown.length || !words.length ? [] : [h('div', { class: 'dim small', style: 'padding:8px' }, 'No font by that name.')]));
+  };
+  fontList.addEventListener('mouseleave', () => { clearTimeout(hoverTimer); if (previewFont !== null) { previewFont = null; drawPreview(); } });
+  (S.fonts ? Promise.resolve() : fetch('/api/fonts').then(r => r.json()).then(r => { S.fonts = r.fonts; }))
+    .then(drawFonts, () => { fontList.replaceChildren(h('div', { class: 'dim small', style: 'padding:8px' }, 'Could not list the fonts on this computer.')); });
+  drawPreview();
   const card = which => {
     const on = h('input', { type: 'checkbox', checked: !!set[`${which}_card`], onchange: e => save({ [`${which}_card`]: e.target.checked }) });
     const fallback = which === 'start' ? `Welcome to ${S.project.name}` : `Thanks for watching ${S.project.name}`;
     return h('div', { class: 'cardrow' },
       h('label', { class: 'check' }, on, which === 'start' ? ' Open with a title card' : ' Close with a title card'),
       h('textarea', { rows: 2, value: set[`${which}_text`] || '', placeholder: fallback, 'aria-label': `${which === 'start' ? 'Opening' : 'Closing'} message`,
-        onchange: e => save({ [`${which}_text`]: e.target.value }) }));
+        onchange: e => { previewWhich = which; drawWhich(); save({ [`${which}_text`]: e.target.value }).then(drawPreview); } }));
   };
   const fileInfo = h('div', { class: 'dim small', style: 'margin-top:8px', id: 'fileInfo' });
   const describeFile = () => {
@@ -1049,6 +1092,95 @@ function renderSetup() {
     return h('label', { class: 'field level', title: hint }, label,
       h('span', {}, h('input', { type: 'range', min: lo, max: hi, step: 1, value: set[key], 'aria-label': label,
         oninput: e => { shown.textContent = `${e.target.value} dB`; }, onchange: e => save({ [key]: +e.target.value }) }), ' ', shown));
+  };
+  // How the film sounds, as a pie you drag: people talking (the music dips under them), video whose own
+  // sound is mixed with the music, and video played muted under the music. Each handle on the rim moves
+  // the edge between two slices; arrow keys move a focused handle by one per cent.
+  const mixPie = () => {
+    const story = set.telling === 'story';
+    const talkKey = story ? 'story_share' : 'speech_share';
+    const [tLo, tHi] = story ? [0.2, 0.9] : [0, 0.6];
+    const num = (v, d) => (Number.isFinite(+v) && v !== null && v !== '' ? +v : d);
+    let talk = Math.min(tHi, Math.max(tLo, num(set[talkKey], story ? 0.6 : 0.22)));
+    let mixed = Math.min(1 - talk, Math.max(0, num(set.mixed_share, 0.25)));
+    const R = 90, NS = 'http://www.w3.org/2000/svg';
+    const el = (tag, attrs = {}) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+    const at = f => [R * Math.cos(f * 2 * Math.PI - Math.PI / 2), R * Math.sin(f * 2 * Math.PI - Math.PI / 2)];
+    const arc = (f0, f1) => {
+      if (f1 - f0 <= 0.0005) return '';
+      if (f1 - f0 >= 0.9995) return `M 0 ${-R} A ${R} ${R} 0 1 1 0 ${R} A ${R} ${R} 0 1 1 0 ${-R} Z`;
+      const [x0, y0] = at(f0), [x1, y1] = at(f1);
+      return `M 0 0 L ${x0} ${y0} A ${R} ${R} 0 ${f1 - f0 > 0.5 ? 1 : 0} 1 ${x1} ${y1} Z`;
+    };
+    const svg = el('svg', { viewBox: '-110 -110 220 220', class: 'mixpie', role: 'group', 'aria-label': 'How the film sounds' });
+    const slices = ['talk', 'mixed', 'muted'].map(k => svg.appendChild(el('path', { class: `slice ${k}` })));
+    const handle = (label) => {
+      const g = svg.appendChild(el('circle', { r: 9, class: 'pie-handle', tabindex: 0, role: 'slider', 'aria-label': label }));
+      return g;
+    };
+    const hA = handle('Edge between talking and video mixed with music');
+    const hB = handle('Edge between video mixed with music and muted video');
+    const legend = h('div', { class: 'pie-legend' });
+    const pct = f => `${Math.round(f * 100)} %`;
+    const draw = () => {
+      const b = talk + mixed;
+      slices[0].setAttribute('d', arc(0, talk)); slices[1].setAttribute('d', arc(talk, b)); slices[2].setAttribute('d', arc(b, 1));
+      for (const [hd, f] of [[hA, talk], [hB, b]]) { const [x, y] = at(f); hd.setAttribute('cx', x); hd.setAttribute('cy', y); hd.setAttribute('aria-valuenow', Math.round(f * 100)); }
+      const row = (k, name, f, about) => h('div', { class: 'pie-row' }, h('i', { class: `sw ${k}` }), h('b', {}, pct(f)), h('span', {}, name, h('span', { class: 'dim small' }, ` · ${about}`)));
+      legend.replaceChildren(
+        row('talk', 'People talking', talk, 'the music dips underneath'),
+        row('mixed', "Video's own sound mixed with music", mixed, 'laughter, cheering and singing are picked first'),
+        row('muted', 'Muted video with music', 1 - b, 'the rest of the video, and the photos'));
+    };
+    const commit = () => save({ [talkKey]: Math.round(talk * 100) / 100, mixed_share: Math.round(mixed * 100) / 100 });
+    // Move one edge to f (0..1 round the circle), keeping the other where it is.
+    const moveA = f => { const b = talk + mixed; talk = Math.min(tHi, Math.max(tLo, Math.min(b, f))); mixed = b - talk; };
+    const moveB = f => { mixed = Math.max(0, Math.min(1, f) - talk); };
+    let active = null, last = 0;
+    const fracOf = e => {
+      const r = svg.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width * 220 - 110, y = (e.clientY - r.top) / r.height * 220 - 110;
+      let f = (Math.atan2(y, x) + Math.PI / 2) / (2 * Math.PI);
+      f = ((f % 1) + 1) % 1;
+      if (last > 0.75 && f < 0.25) f = 1; else if (last < 0.25 && f > 0.75) f = 0;  // no jumping across the top
+      return Math.round(f * 100) / 100;
+    };
+    const down = which => e => {
+      e.preventDefault();
+      active = Math.abs(mixed) < 0.015 ? 'either' : which;  // edges on top of each other: the drag's direction decides
+      last = which === 'A' ? talk : talk + mixed;
+      svg.setPointerCapture(e.pointerId);
+    };
+    hA.addEventListener('pointerdown', down('A'));
+    hB.addEventListener('pointerdown', down('B'));
+    svg.addEventListener('pointermove', e => {
+      if (!active) return;
+      const f = fracOf(e);
+      if (active === 'either') { if (Math.abs(f - last) < 0.01) return; active = f < last ? 'A' : 'B'; }
+      (active === 'A' ? moveA : moveB)(f);
+      last = f;
+      draw();
+    });
+    const up = () => { if (active) { active = null; commit(); } };
+    svg.addEventListener('pointerup', up);
+    svg.addEventListener('pointercancel', up);
+    let keyTimer = 0;
+    const key = which => e => {
+      const step = { ArrowRight: 0.01, ArrowUp: 0.01, ArrowLeft: -0.01, ArrowDown: -0.01 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      if (which === 'A') moveA(talk + step); else moveB(talk + mixed + step);
+      draw();
+      clearTimeout(keyTimer); keyTimer = setTimeout(commit, 500);
+    };
+    hA.addEventListener('keydown', key('A'));
+    hB.addEventListener('keydown', key('B'));
+    draw();
+    return h('div', { class: 'field' }, h('span', {}, 'How the film sounds'),
+      h('div', { class: 'pie-wrap' }, svg, h('div', {}, legend,
+        h('p', { class: 'dim small', style: 'margin:8px 0 0' }, 'Drag the white handles round the edge. ',
+          'The talking share applies the next time the film is built; which video is heard changes straight away. ',
+          'To hear one clip on its own with no music at all, click it in the Film or Timeline tab and choose No music over this.'))));
   };
   // A share of the film, as a slider that says what it means while you drag it.
   const share = (key, label, lo, hi, fallback, says) => {
@@ -1131,9 +1263,8 @@ function renderSetup() {
           h('option', { value: 'highlights', selected: set.telling !== 'story' }, 'Highlights: the best moments, set to music'),
           h('option', { value: 'story', selected: set.telling === 'story' }, 'A story told through what is said (documentary, tour, vlog)'))),
       ...(set.telling === 'story'
-        ? [share('story_share', 'Speech and pictures', 20, 90, 0.6, v => `${v} % people speaking · ${100 - v} % pictures over music`)]
-        : [share('photo_share', 'Photos and video', 0, 60, 0.1, v => `${v} % photos · ${100 - v} % video`),
-           share('speech_share', 'Speech and music', 0, 60, 0.22, v => `${v} % people talking · ${100 - v} % music (it dips under the talking)`)]),
+        ? [mixPie()]
+        : [share('photo_share', 'Photos and video', 0, 60, 0.1, v => `${v} % photos · ${100 - v} % video`), mixPie()]),
       set.telling === 'story' ? h('p', { class: 'dim small', style: 'margin-top:-4px' },
         'The planning model reads every line that was said, with its exact time, picks whole passages (an explanation from its start to its end), and writes them into a script. ',
         'Long passages cut away to the pictures being talked about while the words carry on.') : null,
@@ -1167,15 +1298,22 @@ function renderSetup() {
     h('div', { class: 'card' }, h('h2', {}, 'Title cards'),
       h('p', { class: 'dim small', style: 'margin-top:0' }, 'Both are off unless you tick them. Leave a message empty to use the one shown in grey.'),
       card('start'), card('end'),
-      h('label', { class: 'check', style: 'margin-top:8px' }, h('input', { type: 'checkbox', checked: !!set.end_card_photo, onchange: e => save({ end_card_photo: e.target.checked }) }),
-        ' Show a photo on the closing card (the first line goes above it, the rest below)')),
+      h('label', { class: 'check', style: 'margin-top:8px' }, h('input', { type: 'checkbox', checked: !!set.end_card_photo,
+        onchange: e => { previewWhich = 'end'; drawWhich(); save({ end_card_photo: e.target.checked }).then(drawPreview); } }),
+        ' Show a photo on the closing card (the first line goes above it, the rest below)'),
+      h('h3', { class: 'fonthead' }, 'Font'),
+      h('div', { class: 'fontpick' },
+        h('div', { class: 'fontside' }, fontSearch, fontList, fontChosen),
+        h('div', { class: 'fontshow' }, cardPreview, whichButtons,
+          h('p', { class: 'dim small', style: 'margin:0' }, 'Point at a font to try it on the card; click to choose it. Fonts installed since the app started appear after a restart.')))),
     h('div', { class: 'card drop', id: 'dropMusic' }, h('h2', {}, 'Music'),
       h('p', { class: 'dim small', style: 'margin-top:0' }, 'Tracks play in this order under the film. Drag audio files here, or add them below.'),
       pathList(S.project.music, p => act(() => api('/api/music', { remove: p }))),
       addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music'),
       level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
       level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
-      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.')),
+      level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.'),
+      level('broll_gain_db', 'Video mixed with music', -40, 0, 'How loud a clip\'s own sound plays where it is mixed with the music, compared with speech. 0 dB is as loud as speech; -40 dB is all but silent. How much of the film this is: the pie in The film.')),
     h('div', { class: 'card' }, h('h2', {}, 'Photo highlights'),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!set.photo_highlights, onchange: e => save({ photo_highlights: e.target.checked }).then(updateTabs) }),
         ' Pick out the best photos too'),
@@ -1541,14 +1679,15 @@ async function openFullScript() {
     const head = [label, s.passage && s.passage.kind !== 'moment' ? s.passage.topic : null, fmtSecs(s.seconds)].filter(Boolean).join(' · ');
     const body = h('div', { class: 'fs-body' }, h('div', { class: 'fs-head' }, head,
       s.manual ? h('span', { class: 'dim' }, ' · placed by you') : null,
-      s.quiet ? h('span', { class: 'dim' }, ' · music only, as its own sound would cut someone off') : null));
-    lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}`);
+      s.quiet ? h('span', { class: 'dim' }, ' · music only, as its own sound would cut someone off') : null,
+      s.own_sound && s.has_audio ? h('span', { class: 'dim' }, ' · its own sound only, no music') : null));
+    lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}${s.own_sound && s.has_audio ? ' (own sound only, no music)' : ''}`);
     if (s.passage && s.passage.why) { body.append(h('div', { class: 'fs-why' }, `Why here: ${s.passage.why}`)); lines.push(`        Why here: ${s.passage.why}`); }
     if (logged) { body.append(h('div', { class: 'fs-moment' }, `What happens: ${s.moment}`)); lines.push(`        What happens: ${s.moment}`); }
     else if (s.moment) { body.append(h('div', { class: 'fs-shows' }, `Cut ${s.moment}`)); lines.push(`        Cut ${s.moment}`); }
     if (s.role === 'talk' && s.said) { body.append(h('div', { class: 'fs-said' }, `“${s.said}”`)); lines.push(`        "${s.said}"`); }
     if (s.shows) { body.append(h('div', { class: 'fs-shows' }, `Seen: ${s.shows}`)); lines.push(`        Seen: ${s.shows}`); }
-    if (s.role !== 'talk' && s.said && !s.quiet) { body.append(h('div', { class: 'fs-shows' }, `Heard under the music: “${s.said}”`)); }
+    if (s.role !== 'talk' && s.said && !s.quiet && (s.mixed || s.own_sound)) { body.append(h('div', { class: 'fs-shows' }, `${s.own_sound ? 'Heard' : 'Heard under the music'}: “${s.said}”`)); }
     for (const cv of s.covers) {
       body.append(h('div', { class: 'fs-cover' }, `↳ at ${fmtClock(cv.at)}, cuts away for ${fmtSecs(cv.seconds)} while the words carry on`, cv.shows ? `: ${cv.shows}` : ''));
       lines.push(`        -> at ${fmtClock(cv.at)} cut away for ${fmtSecs(cv.seconds)}${cv.shows ? `: ${cv.shows}` : ''}`);
@@ -1621,7 +1760,8 @@ function drawFilm(page) {
       grid.append(h('div', { class: `tile ${item.manual ? 'pin' : ''}`, title: `${item.name} · click to adjust, lock or remove`, onclick: () => openTrim(item) },
         h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.media_id}`, alt: '', loading: 'lazy' }),
         placed ? h('span', { class: 'state' }, placed) : null,
-        item.role === 'broll' ? null : h('span', { class: 'mark' }, item.role === 'talk' ? 'speech' : 'photo'),
+        item.own_sound && item.has_audio ? h('span', { class: 'mark' }, 'own sound, no music')
+          : item.role === 'broll' ? null : h('span', { class: 'mark' }, item.role === 'talk' ? 'speech' : 'photo'),
         h('span', { class: 'dur' }, fmtSecs(item.src_out - item.src_in))));
     }
     page.append(h('section', { class: 'month' },
@@ -1757,6 +1897,11 @@ async function openTrim(item) {
     item.anchor === 'start' ? place('Stop opening with this', { anchor: 'none' }) : place('Open the film with this', { anchor: 'start' }),
     item.anchor === 'end' ? place('Stop closing with this', { anchor: 'none' }) : place('Close the film with this', { anchor: 'end' }));
   const lockNote = h('div', { class: 'dim small' }, 'A locked shot stays exactly as it is whenever the film is rebuilt.');
+  const soundRow = item.has_audio ? h('div', {},
+    h('div', { class: 'btns' }, h('button', { class: item.own_sound ? 'on' : '', onclick: () => after(api('/api/edit/sound', { id: item.id, own_sound: !item.own_sound })) },
+      item.own_sound ? '♫ Put the music back over this' : '🔇 No music over this: hear only its own sound')),
+    h('div', { class: 'dim small' }, item.own_sound ? 'The music fades out before this shot and back in after it.'
+      : 'For a recital, a song, a speech: the music fades out and this clip is heard on its own, at full volume.')) : null;
   const common = [
     h('div', {}, h('div', { class: 'name' }, d.name), h('div', { class: 'dim small' }, timeFmt.format(new Date(d.captured_at)))),
   ];
@@ -1830,7 +1975,7 @@ async function openTrim(item) {
         h('button', { title: 'Shortcut: I', onclick: () => setEnd('a', video.currentTime, false) }, 'Start here'),
         h('button', { title: 'Shortcut: O', onclick: () => setEnd('b', video.currentTime, false) }, 'End here'), zoomBtn),
       h('div', { class: 'btns' }, h('button', { class: 'primary', onclick: () => after(api('/api/edit/item', { id: item.id, src_in: T.a, src_out: T.b })) }, 'Save')),
-      lockRow, lockNote,
+      soundRow, lockRow, lockNote,
       h('div', { class: 'btns' }, h('button', { onclick: remove(false) }, 'Take out of the film'), h('button', { class: 'bad', onclick: remove(true) }, 'Never use this clip')),
       d.speech.length ? h('div', {}, h('h3', {}, 'What was said'),
         h('div', { class: 'transcript', style: 'margin-top:6px' }, ...d.speech.map(s =>
@@ -1921,13 +2066,15 @@ function tlpShotAt(t) {
 }
 
 // Rough levels from the project's sound settings: speech at full volume, video under music turned
-// down, the music below speech level and lower again while someone talks.
+// down, the music below speech level and lower again while someone talks. A shot you asked to hear
+// on its own plays at full volume with no music.
 function tlpLevels(it) {
   const set = S.project.settings;
   const val = (k, d) => (Number.isFinite(+set[k]) && set[k] !== null && set[k] !== '' ? +set[k] : d);
   const gain = db => Math.max(0, Math.min(1, Math.pow(10, db / 20)));
   const talk = it.role === 'talk';
-  return { clip: talk ? 1 : it.quiet ? 0 : gain(val('broll_gain_db', -20)),
+  if (it.own_sound && it.has_audio) return { clip: 1, music: 0 };
+  return { clip: talk ? 1 : it.quiet || !it.mixed ? 0 : gain(val('broll_gain_db', -6)),
     music: gain(val('music_db', -24) - val('speech_db', -18) + (talk ? val('duck_db', -14) : 0)) };
 }
 
@@ -2163,14 +2310,15 @@ function drawTimeline(page) {
   items.forEach((it, i) => {
     track.append(h('div', { class: `tl-clip ${it.role} ${it.manual ? 'locked' : ''} ${it.id === TL.sel ? 'sel' : ''}`, dataset: { i },
       style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
-      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}${it.moment && !it.moment.startsWith('around ') ? ` · ${it.moment}` : ''}` },
+      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}${it.own_sound && it.has_audio ? ' · its own sound only, no music' : it.mixed ? ' · its sound mixed with the music' : ''}${it.moment && !it.moment.startsWith('around ') ? ` · ${it.moment}` : ''}` },
       h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
       ...(it.covers || []).map(cv => h('b', { class: 'tl-cover', title: 'Cutaway: these pictures are shown while the words carry on',
         style: `left:${x(cv.at)}px;width:${Math.max(2, x(cv.src_out - cv.src_in))}px;background-image:url("/api/quickthumb/${cv.media_id}")` })),
       h('span', { class: 'tl-tag' }, `${it.anchor === 'start' ? '⇤ ' : it.anchor === 'end' ? '⇥ ' : it.manual ? '🔒 ' : ''}${fmtSecs(dur(it))}`)));
   });
-  const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks' },
-    ...items.map((it, i) => (it.role === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
+  const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks and stopping under shots heard on their own' },
+    ...items.map((it, i) => (it.own_sound && it.has_audio ? h('i', { class: 'off', style: `left:${x(starts[i])}px;width:${x(dur(it))}px` })
+      : it.role === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
   inner.append(ruler, evRow, track, music, h('div', { class: 'tl-playhead' }));
   const scroll = h('div', { class: 'tl-scroll', tabIndex: 0 }, inner);
   const inspect = h('div', { class: 'card', id: 'tlInspect', style: 'margin-top:14px' });
@@ -2205,7 +2353,7 @@ function drawTimeline(page) {
       h('img', { src: sel.thumb ? `/${sel.thumb}` : `/api/quickthumb/${sel.media_id}`, alt: '' }),
       h('div', {},
         h('div', { class: 'name' }, sel.name),
-        h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.role === 'talk' ? 'speech' : sel.role === 'photo' ? 'photo' : 'video over music'}`),
+        h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.own_sound && sel.has_audio ? 'its own sound only, no music' : sel.role === 'talk' ? 'speech' : sel.role === 'photo' ? 'photo' : sel.mixed ? 'its sound mixed with the music' : 'muted, over music'}`),
         h('div', { class: 'small', style: 'margin:6px 0' }, sel.kind === 'video'
           ? `Uses ${fmtClock(sel.src_in)} to ${fmtClock(sel.src_out)} of a ${fmtDur(sel.media_duration)} clip (${fmtSecs(dur(sel))}); at ${fmtDur(starts[i])} in the film.`
           : `Shown for ${fmtSecs(dur(sel))}, at ${fmtDur(starts[i])} in the film.`),
@@ -2218,6 +2366,8 @@ function drawTimeline(page) {
         h('div', { class: 'btns', style: 'margin-top:6px' },
           h('button', { onclick: () => { tlpSeek(starts[i]); tlpPlay(); } }, '▶ Play from here'),
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
+          sel.has_audio ? h('button', { class: sel.own_sound ? 'on' : '', title: 'Hear only this video\'s own sound, at full volume: the music fades out before it and back in after',
+            onclick: () => tlApply(api('/api/edit/sound', { id: sel.id, own_sound: !sel.own_sound })) }, sel.own_sound ? '♫ Put the music back' : '🔇 No music over this') : null,
           h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
           h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),
           h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')),

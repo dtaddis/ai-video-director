@@ -2,6 +2,7 @@
 It serves the browser UI and an API over the project's library."""
 from __future__ import annotations
 
+import io
 import json
 import mimetypes
 import os
@@ -104,6 +105,11 @@ class ItemEdit(BaseModel):
     src_out: float
 
 
+class ItemSound(BaseModel):
+    id: int
+    own_sound: bool  # only its own sound, at full level, with no music
+
+
 class ItemLock(BaseModel):
     id: int
     locked: bool | None = None
@@ -167,6 +173,7 @@ class Settings(BaseModel):
     end_text: str | None = None
     end_card_photo: bool | None = None
     end_photo: int | None = None
+    card_font: str | None = None  # an installed font file for the title cards; empty for the default
     photo_highlights: bool | None = None  # show the Photos tab
     highlights_count: int | None = None
     highlights_period: str | None = None
@@ -174,8 +181,10 @@ class Settings(BaseModel):
     frame_rate: int | None = None
     photo_share: float | None = None
     speech_share: float | None = None
+    mixed_share: float | None = None  # video with its own sound mixed with the music
     music_db: float | None = None
     duck_db: float | None = None
+    broll_gain_db: float | None = None  # a clip's own sound under music-led video, against speech
     speech_db: float | None = None
     event_fades: bool | None = None
     crossfades: str | None = None
@@ -980,6 +989,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def edit_payload(c) -> dict:
         rows = edit.load(c)
         quiet = edit.quiet_ids(c, rows)
+        mixed = edit.mixed_ids(c, rows, proj().settings, quiet)
         items = []
         for r in rows:
             middle = (r["src_in"] + r["src_out"]) / 2 if r["kind"] == "video" else 0.0
@@ -989,7 +999,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
                 "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
-                "quiet": r["id"] in quiet, "moment": r["moment"] or "",
+                "quiet": r["id"] in quiet and not r["own_sound"], "moment": r["moment"] or "",
+                "own_sound": bool(r["own_sound"]), "has_audio": bool(r["has_audio"]) and r["kind"] == "video", "mixed": r["id"] in mixed,
             })
         p = proj()
         keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
@@ -1031,6 +1042,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         try:
             rows = edit.load(c)
             quiet = edit.quiet_ids(c, rows)
+            mixed = edit.mixed_ids(c, rows, p.settings, quiet)
             written = script_mod.load(c) if p.settings.get("telling") == "story" else None
             described = understand.for_media(c)
             lines: dict[int, list] = {}
@@ -1062,7 +1074,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                             and min(r["src_out"], q.src_out) - max(r["src_in"], q.src_in) > 0.5 * q.seconds), None)
                 shot = {"id": r["id"], "at": round(at, 2), "seconds": round(length, 2), "role": r["role"], "kind": r["kind"],
                         "media_id": r["media_id"], "name": Path(r["path"]).name, "when": r["captured_at"], "src_in": r["src_in"],
-                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet, "moment": r["moment"] or "",
+                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet and not r["own_sound"], "moment": r["moment"] or "",
+                        "own_sound": bool(r["own_sound"]), "has_audio": bool(r["has_audio"]) and r["kind"] == "video", "mixed": r["id"] in mixed,
                         "shows": shows(r["media_id"], r["src_in"], r["src_out"]),
                         "said": said(r["media_id"], r["src_in"], r["src_out"]) if r["kind"] == "video" else "",
                         "chapter": chapter_at.get(pas.id) if pas else None,
@@ -1165,6 +1178,22 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         c.close()
         return out
 
+    @app.post("/api/edit/sound")
+    def item_sound(body: ItemSound):
+        """Hear only a shot's own sound, with the music faded out (a recital, a song), or put the music back.
+        The shot is then yours: rebuilding the film keeps it, and keeps it this way."""
+        c = con()
+        row = c.execute("SELECT m.kind, m.has_audio FROM edit_items e JOIN media m ON m.id = e.media_id WHERE e.id = ?", (body.id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        if body.own_sound and not (row["kind"] == "video" and row["has_audio"]):
+            raise HTTPException(400, "This shot has no sound of its own.")
+        c.execute("UPDATE edit_items SET own_sound = ?, manual = 1 WHERE id = ?", (int(body.own_sound), body.id))
+        c.commit()
+        out = edit_payload(c)
+        c.close()
+        return out
+
     @app.post("/api/edit/lock")
     def lock_item(body: ItemLock):
         """Lock a shot so rebuilding leaves it alone, or make it the film's opening or closing shot."""
@@ -1217,6 +1246,38 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         c.close()
         return out
 
+    @app.get("/api/fonts")
+    def fonts():
+        """The fonts on this computer that a title card can be written in."""
+        return {"fonts": [{"path": f["path"], "family": f["family"], "style": f["style"], "label": f["label"]} for f in render.installed_fonts()]}
+
+    @app.get("/api/card-preview")
+    def card_preview(which: str = "start", font: str | None = None, text: str | None = None, photo: bool | None = None):
+        """A title card as it will look, small, drawn in `font` (the chosen one if left out)
+        and with `text` (the saved message if left out), before either is saved."""
+        if which not in ("start", "end"):
+            raise HTTPException(400, "A card is the start or the end one.")
+        p = proj()
+        settings = dict(p.settings)
+        if font is not None:
+            if font and not render.font_file(font):
+                raise HTTPException(400, "That font is not installed on this computer.")
+            settings["card_font"] = render.font_file(font)
+        if text is not None:
+            settings[f"{which}_text"] = text[:500]
+        if photo is not None:
+            settings["end_card_photo"] = photo
+        w, h = render.output_size(settings)
+        scale = 960 / max(w, h)  # everything on a card is in proportion to its size, so a small one looks the same
+        c = con()
+        try:
+            picture = render.card_picture(c, p, which, (int(w * scale), int(h * scale)), settings)
+        finally:
+            c.close()
+        buf = io.BytesIO()
+        picture.save(buf, "PNG")
+        return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
     @app.post("/api/settings")
     def change_settings(body: Settings):
         p = proj()
@@ -1232,7 +1293,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     raise HTTPException(400, "That is not a model name.")
         if "planner_model" in changed and not (0 < len((changed["planner_model"] or "").strip()) <= 100):
             raise HTTPException(400, "Choose a planning model.")
-        limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "speech_db": (-30.0, -10.0)}
+        limits = {"photo_share": (0.0, 0.6), "speech_share": (0.0, 0.6), "mixed_share": (0.0, 1.0), "story_share": (0.2, 0.9), "music_db": (-40.0, -10.0), "duck_db": (-30.0, 0.0), "broll_gain_db": (-40.0, 0.0), "speech_db": (-30.0, -10.0)}
         for key, value in changed.items():
             if key == "name":
                 if (value or "").strip():
@@ -1255,6 +1316,10 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             elif key in limits:
                 if value is not None:
                     p.settings[key] = max(limits[key][0], min(float(value), limits[key][1]))
+            elif key == "card_font":
+                if value and not render.font_file(value):
+                    raise HTTPException(400, "That font is not installed on this computer.")
+                p.settings[key] = render.font_file(value)
             elif key == "highlights_count":
                 p.settings[key] = max(1, min(int(value or 1), 50))
             elif key == "highlights_moments":

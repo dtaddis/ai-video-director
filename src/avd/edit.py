@@ -46,6 +46,7 @@ class Candidate:
     # being seconds into this shot. How a long explanation shows what it is talking about.
     covers: list = field(default_factory=list)
     moment: str = ""  # what happens, beat by beat, when the shot was cut around a moment
+    own_sound: bool = False  # you asked for only its own sound here: the music fades out
 
     @property
     def seconds(self) -> float:
@@ -608,10 +609,10 @@ def order_key(c) -> tuple:
 def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
     con.execute("DELETE FROM edit_items")
     con.executemany(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, own_sound) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at,
-          json.dumps(c.covers) if c.covers else None, c.moment or None) for i, c in enumerate(items)],
+          json.dumps(c.covers) if c.covers else None, c.moment or None, int(c.own_sound)) for i, c in enumerate(items)],
     )
     con.commit()
 
@@ -657,6 +658,42 @@ def quiet_ids(con: sqlite3.Connection, rows) -> set[int]:
     return {r["id"] for r in rows if r["media_id"] in want and r["role"] == "broll" and cut_off(words.get(r["media_id"], []), r["src_in"], r["src_out"])}
 
 
+def mixed_ids(con: sqlite3.Connection, rows, settings: dict, quiet: set[int] | None = None) -> set[int]:
+    """Pictures-over-music shots whose own sound is heard, mixed with the music, so that they
+    fill about `mixed_share` of the film; the rest play muted under it. Shots with something
+    worth hearing go first (laughter, cheering, singing, a splash), then the rest in film order.
+    Worked out afresh each time, so moving the share changes the film without rebuilding it."""
+    from . import sounds
+
+    quiet = quiet if quiet is not None else quiet_ids(con, rows)
+    total = sum(r["src_out"] - r["src_in"] for r in rows) or 1.0
+    want = float(settings.get("mixed_share") or 0.0) * total
+    able = [r for r in rows if r["role"] == "broll" and r["kind"] == "video" and r["has_audio"]
+            and r["id"] not in quiet and not r["own_sound"]]
+    if want <= 0 or not able:
+        return set()
+    heard: dict[int, list] = {}
+    marks = ",".join("?" * len({r["media_id"] for r in able}))
+    for s in con.execute(f"SELECT media_id, t0, t1, label, score FROM sounds WHERE media_id IN ({marks})", tuple({r["media_id"] for r in able})):
+        heard.setdefault(s["media_id"], []).append(s)
+
+    def worth(r) -> float:
+        score = 0.0
+        for s in heard.get(r["media_id"], []):
+            if s["t1"] > r["src_in"] and s["t0"] < r["src_out"]:
+                score += 2.0 if s["label"] in sounds.REACTION_WORDS else 1.5 if s["label"] in sounds.ACTIONS.values() else 0.5
+        return score + (1.0 if (r["moment"] or "") and not (r["moment"] or "").startswith("around ") else 0.0)
+
+    out: set[int] = set()
+    got = 0.0
+    for r in sorted(able, key=lambda r: (-worth(r), r["pos"])):
+        if got >= want - 0.5:  # near enough: half a second over is better than a shot short
+            break
+        out.add(r["id"])
+        got += r["src_out"] - r["src_in"]
+    return out
+
+
 def load(con: sqlite3.Connection) -> list[sqlite3.Row]:
     """The current edit, in order, joined with what is needed to show or render it."""
     return con.execute(
@@ -670,7 +707,8 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
     """Plan the film afresh, keeping every item you adjusted by hand."""
     kept = [
         Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
-                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r), moment=r["moment"] or "")
+                  locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r), moment=r["moment"] or "",
+                  own_sound=bool(r["own_sound"]))
         for r in load(con) if r["manual"]
     ]
     from . import director, script  # here, not at the top: they build on this module

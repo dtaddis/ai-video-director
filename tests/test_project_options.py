@@ -257,6 +257,8 @@ def test_new_settings_are_kept_within_limits(client):
     assert (saved["frame_rate"], saved["photo_share"], saved["music_db"], saved["crossfades"], saved["event_fades"]) == (25, 0.6, -40.0, "often", False)
     assert client.post("/api/settings", json={"frame_rate": 29}).status_code == 400
     assert client.post("/api/settings", json={"crossfades": "always"}).status_code == 400
+    assert client.post("/api/settings", json={"broll_gain_db": -9}).json()["broll_gain_db"] == -9.0  # a video's own sound under the music
+    assert client.post("/api/settings", json={"broll_gain_db": 12}).json()["broll_gain_db"] == 0.0
 
 
 def test_fades_around_events_and_cross_fades_within(film):  # noqa: F811
@@ -331,3 +333,25 @@ def test_the_app_reopens_the_project_used_last(client, tmp_path):
     client.post("/api/open", json={"slug": "film"})
     client.get("/api/library")
     assert find_project(None, tmp_path).name == "Test Film"
+
+
+def test_title_card_font_is_one_installed_here_and_previewed(client):
+    fonts = client.get("/api/fonts").json()["fonts"]
+    assert all({"path", "family", "style", "label"} <= f.keys() for f in fonts)
+    png = client.get("/api/card-preview", params={"which": "end", "text": "Thanks\nfor watching"})
+    assert png.status_code == 200 and png.headers["content-type"] == "image/png" and png.content[:4] == b"\x89PNG"
+    assert client.post("/api/settings", json={"card_font": "C:/not/a/font.ttf"}).status_code == 400
+    assert client.get("/api/card-preview", params={"font": "C:/not/a/font.ttf"}).status_code == 400
+    assert client.get("/api/card-preview", params={"which": "middle"}).status_code == 400
+    if fonts:  # a computer with no fonts at all still gets the default
+        assert client.post("/api/settings", json={"card_font": fonts[0]["path"]}).json()["card_font"] == fonts[0]["path"]
+        assert client.get("/api/card-preview", params={"font": fonts[-1]["path"]}).status_code == 200
+    assert client.post("/api/settings", json={"card_font": ""}).json()["card_font"] is None
+
+
+def test_the_old_closing_card_font_carries_over(tmp_path: Path):
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "project.json").write_text('{"name": "P", "settings": {"end_font": "segoesc.ttf"}}', encoding="utf-8")
+    proj = Project(root=root, name="P", sources=[])
+    assert Project.load(proj.root).settings["card_font"] == "segoesc.ttf"
