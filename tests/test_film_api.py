@@ -96,62 +96,74 @@ def test_project_settings_from_the_first_tab(client):
     assert client.post("/api/settings", json={"name": "   "}).json()["name"] == "Our Year"  # a blank name is ignored
 
 
-def test_a_shot_heard_on_its_own_has_no_music_under_it(client, film):  # noqa: F811
+def _levels(con, proj):
+    """For each shot: (shot, its own sound's loudness, the music's peak), from a fresh mix."""
     import numpy as np
 
-    from avd import audio, db, render
-
-    proj = film[0]
-    con = db.connect(proj.db_path)  # the app's own connection was closed
-    items = client.post("/api/edit/build", json={"target_minutes": 0.5}).json()["items"]
-    clip = next(i for i in items if i["role"] == "broll" and i["has_audio"])
-    photo = next(i for i in items if i["kind"] == "photo")
-    assert client.post("/api/edit/sound", json={"id": photo["id"], "own_sound": True}).status_code == 400
-    after = client.post("/api/edit/sound", json={"id": clip["id"], "own_sound": True}).json()["items"]
-    marked = next(i for i in after if i["id"] == clip["id"])
-    assert marked["own_sound"] and marked["manual"]  # yours now: a rebuild keeps it
-    rebuilt = client.post("/api/edit/build", json={"target_minutes": 0.5}).json()["items"]
-    assert any(i["media_id"] == clip["media_id"] and i["own_sound"] for i in rebuilt)
+    from avd import audio, render
 
     shots, total = render.timeline(con, proj, proj.root / "output")
-    alone = next(s for s in shots if s.own_sound)
     sound, bed = render.mix(shots, total, proj)
-    a0, a1 = int(alone.start / 30 * audio.SR), int((alone.start + alone.frames) / 30 * audio.SR)
-    assert np.abs(bed[a0:a1]).max() < 1e-4  # no music at all
-    assert audio.loudness_db(sound[a0:a1]) == pytest.approx(proj.settings["speech_db"], abs=4)  # its own sound, up at full level
-    assert np.abs(bed).max() > 0.03  # the music plays elsewhere
+    out = []
+    for s in shots:
+        a, b = int(s.start / 30 * audio.SR) + audio.SR // 4, int((s.start + s.frames) / 30 * audio.SR) - audio.SR // 4
+        out.append((s, audio.loudness_db((sound - bed)[a:b]) if b > a else -99.0, float(np.abs(bed[a:b]).max()) if b > a else 0.0))
+    return out
 
-    client.post("/api/edit/sound", json={"id": next(i["id"] for i in rebuilt if i["own_sound"]), "own_sound": False})
-    assert not any(s.own_sound for s in render.timeline(con, proj, proj.root / "output")[0])
+
+def test_each_shot_can_be_muted_mixed_or_heard_alone(client, film):  # noqa: F811
+    from avd import db
+
+    proj = film[0]
+    proj.settings["mixed_share"] = 0.0  # this copy is the test's own: nothing is mixed in unless chosen
+    client.post("/api/settings", json={"mixed_share": 0.0})
+    items = client.post("/api/edit/build", json={"target_minutes": 0.5}).json()["items"]
+    clips = [i for i in items if i["role"] == "broll" and i["has_audio"]]
+    photo = next(i for i in items if i["kind"] == "photo")
+    assert len(clips) >= 3 and all(i["heard"] == "muted" and i["sound"] is None for i in clips)
+    assert client.post("/api/edit/sound", json={"id": photo["id"], "sound": "alone"}).status_code == 400
+    assert client.post("/api/edit/sound", json={"id": clips[0]["id"], "sound": "loud"}).status_code == 400
+    for clip, choice in zip(clips, ("alone", "mixed", "muted")):
+        after = client.post("/api/edit/sound", json={"id": clip["id"], "sound": choice}).json()["items"]
+        marked = next(i for i in after if i["id"] == clip["id"])
+        assert marked["sound"] == marked["heard"] == choice and marked["manual"]  # yours now: a rebuild keeps it
+    rebuilt = client.post("/api/edit/build", json={"target_minutes": 0.5}).json()["items"]
+    assert sorted(i["sound"] for i in rebuilt if i["sound"]) == ["alone", "mixed", "muted"]
+
+    con = db.connect(proj.db_path)  # the app's own connection was closed
+    by = {s.heard: (own, music) for s, own, music in _levels(con, proj) if s.role == "broll" and s.has_audio}
+    assert by["alone"][1] < 1e-4 and by["alone"][0] == pytest.approx(proj.settings["speech_db"], abs=4)  # no music; up at full level
+    assert by["mixed"][1] > 0.01 and by["mixed"][0] > -45  # heard, with the music
+    assert by["muted"][1] > 0.01 and by["muted"][0] < -60  # only the music
+
+    alone = next(i for i in rebuilt if i["sound"] == "alone")
+    back = client.post("/api/edit/sound", json={"id": alone["id"], "sound": None}).json()["items"]
+    assert next(i for i in back if i["id"] == alone["id"])["heard"] == "muted"  # the film's mix again
 
 
 def test_the_mix_share_chooses_which_video_is_heard(client, film):  # noqa: F811
-    import numpy as np
-
-    from avd import audio, db, render
-
     proj = film[0]
     client.post("/api/edit/build", json={"target_minutes": 0.5})
-    con = db.connect(proj.db_path)
 
-    def heard(share):
-        items = client.post("/api/settings", json={"mixed_share": share}).json() and client.get("/api/edit").json()["items"]
-        proj.settings["mixed_share"] = share  # the server saved it; this copy is the test's own
-        shots, total = render.timeline(con, proj, proj.root / "output")
-        sound, bed = render.mix(shots, total, proj)
-        clips = sound - bed
-        level = {}
-        for s in shots:
-            if s.role == "broll" and s.has_audio:
-                a, b = int(s.start / 30 * audio.SR) + audio.SR // 4, int((s.start + s.frames) / 30 * audio.SR) - audio.SR // 4
-                level[s.mixed] = max(level.get(s.mixed, -99.0), audio.loudness_db(clips[a:b]) if b > a else -99.0)
-        return [i for i in items if i["mixed"]], level
+    def mixed(share):
+        client.post("/api/settings", json={"mixed_share": share})
+        return [i for i in client.get("/api/edit").json()["items"] if i["heard"] == "mixed"]
 
-    none, level = heard(0.0)
-    assert none == [] and level.get(False, -99) < -60  # muted under the music
-    every, level = heard(1.0)
     able = [i for i in client.get("/api/edit").json()["items"] if i["role"] == "broll" and i["has_audio"] and not i["quiet"]]
-    assert len(every) == len(able) > 0 and level[True] > -45  # mixed in, and heard
-    some, _ = heard(0.1)
-    assert 0 < len(some) < len(able)
+    assert mixed(0.0) == [] and len(mixed(1.0)) == len(able) > 0
+    assert 0 < len(mixed(0.1)) < len(able)
     assert client.post("/api/settings", json={"mixed_share": 3}).json()["mixed_share"] == 1.0
+
+
+def test_a_shot_chosen_before_choices_existed_is_still_heard_alone(tmp_path):
+    import sqlite3
+
+    from avd import db
+
+    path = tmp_path / "library.db"
+    old = sqlite3.connect(path)
+    old.executescript(db.SCHEMA.replace("    sound TEXT ", "    own_sound INTEGER DEFAULT 0 "))
+    old.execute("INSERT INTO edit_items (pos, media_id, role, src_in, src_out, own_sound) VALUES (0, 1, 'broll', 0, 3, 1)")
+    old.commit()
+    old.close()
+    assert db.connect(path).execute("SELECT sound FROM edit_items").fetchone()[0] == "alone"

@@ -107,7 +107,7 @@ class ItemEdit(BaseModel):
 
 class ItemSound(BaseModel):
     id: int
-    own_sound: bool  # only its own sound, at full level, with no music
+    sound: str | None = None  # None: follow the film's mix | 'muted' | 'mixed' (with the music) | 'alone' (no music)
 
 
 class ItemLock(BaseModel):
@@ -989,7 +989,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def edit_payload(c) -> dict:
         rows = edit.load(c)
         quiet = edit.quiet_ids(c, rows)
-        mixed = edit.mixed_ids(c, rows, proj().settings, quiet)
+        heard = edit.hearing(c, rows, proj().settings, quiet)
         items = []
         for r in rows:
             middle = (r["src_in"] + r["src_out"]) / 2 if r["kind"] == "video" else 0.0
@@ -999,8 +999,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
                 "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
-                "quiet": r["id"] in quiet and not r["own_sound"], "moment": r["moment"] or "",
-                "own_sound": bool(r["own_sound"]), "has_audio": bool(r["has_audio"]) and r["kind"] == "video", "mixed": r["id"] in mixed,
+                "quiet": r["id"] in quiet and not r["sound"], "moment": r["moment"] or "",
+                "sound": r["sound"], "heard": heard[r["id"]], "has_audio": bool(r["has_audio"]) and r["kind"] == "video",
             })
         p = proj()
         keys = SETTING_KEYS + ("story", "start_card_seconds", "end_card_seconds")
@@ -1042,7 +1042,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         try:
             rows = edit.load(c)
             quiet = edit.quiet_ids(c, rows)
-            mixed = edit.mixed_ids(c, rows, p.settings, quiet)
+            heard = edit.hearing(c, rows, p.settings, quiet)
             written = script_mod.load(c) if p.settings.get("telling") == "story" else None
             described = understand.for_media(c)
             lines: dict[int, list] = {}
@@ -1074,8 +1074,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                             and min(r["src_out"], q.src_out) - max(r["src_in"], q.src_in) > 0.5 * q.seconds), None)
                 shot = {"id": r["id"], "at": round(at, 2), "seconds": round(length, 2), "role": r["role"], "kind": r["kind"],
                         "media_id": r["media_id"], "name": Path(r["path"]).name, "when": r["captured_at"], "src_in": r["src_in"],
-                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet and not r["own_sound"], "moment": r["moment"] or "",
-                        "own_sound": bool(r["own_sound"]), "has_audio": bool(r["has_audio"]) and r["kind"] == "video", "mixed": r["id"] in mixed,
+                        "src_out": r["src_out"], "manual": bool(r["manual"]), "quiet": r["id"] in quiet and not r["sound"], "moment": r["moment"] or "",
+                        "sound": r["sound"], "heard": heard[r["id"]], "has_audio": bool(r["has_audio"]) and r["kind"] == "video",
                         "shows": shows(r["media_id"], r["src_in"], r["src_out"]),
                         "said": said(r["media_id"], r["src_in"], r["src_out"]) if r["kind"] == "video" else "",
                         "chapter": chapter_at.get(pas.id) if pas else None,
@@ -1180,15 +1180,21 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
 
     @app.post("/api/edit/sound")
     def item_sound(body: ItemSound):
-        """Hear only a shot's own sound, with the music faded out (a recital, a song), or put the music back.
-        The shot is then yours: rebuilding the film keeps it, and keeps it this way."""
+        """Choose how a shot is heard: muted under the music, its own sound mixed with the music, or its
+        own sound alone with the music faded out around it (a recital, a song); or leave it to the
+        film's mix. A choice makes the shot yours: rebuilding the film keeps it, and keeps it this way."""
         c = con()
         row = c.execute("SELECT m.kind, m.has_audio FROM edit_items e JOIN media m ON m.id = e.media_id WHERE e.id = ?", (body.id,)).fetchone()
         if row is None:
             raise HTTPException(404, "That shot is no longer in the film.")
-        if body.own_sound and not (row["kind"] == "video" and row["has_audio"]):
+        if body.sound not in (None, *edit.SOUNDS):
+            raise HTTPException(400, "A shot can be muted, mixed with the music, or heard alone.")
+        if body.sound and not (row["kind"] == "video" and row["has_audio"]):
             raise HTTPException(400, "This shot has no sound of its own.")
-        c.execute("UPDATE edit_items SET own_sound = ?, manual = 1 WHERE id = ?", (int(body.own_sound), body.id))
+        if body.sound:
+            c.execute("UPDATE edit_items SET sound = ?, manual = 1 WHERE id = ?", (body.sound, body.id))
+        else:
+            c.execute("UPDATE edit_items SET sound = NULL WHERE id = ?", (body.id,))
         c.commit()
         out = edit_payload(c)
         c.close()

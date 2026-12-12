@@ -1180,7 +1180,7 @@ function renderSetup() {
       h('div', { class: 'pie-wrap' }, svg, h('div', {}, legend,
         h('p', { class: 'dim small', style: 'margin:8px 0 0' }, 'Drag the white handles round the edge. ',
           'The talking share applies the next time the film is built; which video is heard changes straight away. ',
-          'To hear one clip on its own with no music at all, click it in the Film or Timeline tab and choose No music over this.'))));
+          'To choose for one clip (muted, with music, or its own sound only), click it in the Film or Timeline tab.'))));
   };
   // A share of the film, as a slider that says what it means while you drag it.
   const share = (key, label, lo, hi, fallback, says) => {
@@ -1680,14 +1680,16 @@ async function openFullScript() {
     const body = h('div', { class: 'fs-body' }, h('div', { class: 'fs-head' }, head,
       s.manual ? h('span', { class: 'dim' }, ' · placed by you') : null,
       s.quiet ? h('span', { class: 'dim' }, ' · music only, as its own sound would cut someone off') : null,
-      s.own_sound && s.has_audio ? h('span', { class: 'dim' }, ' · its own sound only, no music') : null));
-    lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}${s.own_sound && s.has_audio ? ' (own sound only, no music)' : ''}`);
+      s.heard === 'alone' ? h('span', { class: 'dim' }, ' · its own sound only, no music') : null,
+      s.sound === 'mixed' && s.role !== 'talk' ? h('span', { class: 'dim' }, ' · its sound mixed with the music') : null,
+      s.sound === 'muted' ? h('span', { class: 'dim' }, ' · muted') : null));
+    lines.push(`${fmtClock(s.at)}  ${head.toUpperCase()}${s.quiet ? ' (music only)' : ''}${s.heard === 'alone' ? ' (own sound only, no music)' : ''}`);
     if (s.passage && s.passage.why) { body.append(h('div', { class: 'fs-why' }, `Why here: ${s.passage.why}`)); lines.push(`        Why here: ${s.passage.why}`); }
     if (logged) { body.append(h('div', { class: 'fs-moment' }, `What happens: ${s.moment}`)); lines.push(`        What happens: ${s.moment}`); }
     else if (s.moment) { body.append(h('div', { class: 'fs-shows' }, `Cut ${s.moment}`)); lines.push(`        Cut ${s.moment}`); }
     if (s.role === 'talk' && s.said) { body.append(h('div', { class: 'fs-said' }, `“${s.said}”`)); lines.push(`        "${s.said}"`); }
     if (s.shows) { body.append(h('div', { class: 'fs-shows' }, `Seen: ${s.shows}`)); lines.push(`        Seen: ${s.shows}`); }
-    if (s.role !== 'talk' && s.said && !s.quiet && (s.mixed || s.own_sound)) { body.append(h('div', { class: 'fs-shows' }, `${s.own_sound ? 'Heard' : 'Heard under the music'}: “${s.said}”`)); }
+    if (s.role !== 'talk' && s.said && (s.heard === 'mixed' || s.heard === 'alone')) { body.append(h('div', { class: 'fs-shows' }, `${s.heard === 'alone' ? 'Heard' : 'Heard under the music'}: “${s.said}”`)); }
     for (const cv of s.covers) {
       body.append(h('div', { class: 'fs-cover' }, `↳ at ${fmtClock(cv.at)}, cuts away for ${fmtSecs(cv.seconds)} while the words carry on`, cv.shows ? `: ${cv.shows}` : ''));
       lines.push(`        -> at ${fmtClock(cv.at)} cut away for ${fmtSecs(cv.seconds)}${cv.shows ? `: ${cv.shows}` : ''}`);
@@ -1760,7 +1762,7 @@ function drawFilm(page) {
       grid.append(h('div', { class: `tile ${item.manual ? 'pin' : ''}`, title: `${item.name} · click to adjust, lock or remove`, onclick: () => openTrim(item) },
         h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.media_id}`, alt: '', loading: 'lazy' }),
         placed ? h('span', { class: 'state' }, placed) : null,
-        item.own_sound && item.has_audio ? h('span', { class: 'mark' }, 'own sound, no music')
+        item.heard === 'alone' ? h('span', { class: 'mark' }, 'own sound, no music')
           : item.role === 'broll' ? null : h('span', { class: 'mark' }, item.role === 'talk' ? 'speech' : 'photo'),
         h('span', { class: 'dur' }, fmtSecs(item.src_out - item.src_in))));
     }
@@ -1897,11 +1899,8 @@ async function openTrim(item) {
     item.anchor === 'start' ? place('Stop opening with this', { anchor: 'none' }) : place('Open the film with this', { anchor: 'start' }),
     item.anchor === 'end' ? place('Stop closing with this', { anchor: 'none' }) : place('Close the film with this', { anchor: 'end' }));
   const lockNote = h('div', { class: 'dim small' }, 'A locked shot stays exactly as it is whenever the film is rebuilt.');
-  const soundRow = item.has_audio ? h('div', {},
-    h('div', { class: 'btns' }, h('button', { class: item.own_sound ? 'on' : '', onclick: () => after(api('/api/edit/sound', { id: item.id, own_sound: !item.own_sound })) },
-      item.own_sound ? '♫ Put the music back over this' : '🔇 No music over this: hear only its own sound')),
-    h('div', { class: 'dim small' }, item.own_sound ? 'The music fades out before this shot and back in after it.'
-      : 'For a recital, a song, a speech: the music fades out and this clip is heard on its own, at full volume.')) : null;
+  const soundRow = item.has_audio ? h('div', {}, h('div', { class: 'dim small', style: 'margin-bottom:4px' }, 'Its sound'),
+    soundSwitch(item, sound => after(api('/api/edit/sound', { id: item.id, sound })))) : null;
   const common = [
     h('div', {}, h('div', { class: 'name' }, d.name), h('div', { class: 'dim small' }, timeFmt.format(new Date(d.captured_at)))),
   ];
@@ -2073,9 +2072,23 @@ function tlpLevels(it) {
   const val = (k, d) => (Number.isFinite(+set[k]) && set[k] !== null && set[k] !== '' ? +set[k] : d);
   const gain = db => Math.max(0, Math.min(1, Math.pow(10, db / 20)));
   const talk = it.role === 'talk';
-  if (it.own_sound && it.has_audio) return { clip: 1, music: 0 };
-  return { clip: talk ? 1 : it.quiet || !it.mixed ? 0 : gain(val('broll_gain_db', -6)),
-    music: gain(val('music_db', -24) - val('speech_db', -18) + (talk ? val('duck_db', -14) : 0)) };
+  const heard = it.heard || (talk ? 'talk' : 'muted');
+  if (heard === 'alone') return { clip: 1, music: 0 };
+  return { clip: heard === 'talk' ? 1 : heard === 'mixed' ? gain(val('broll_gain_db', -6)) : 0,
+    music: gain(val('music_db', -24) - val('speech_db', -18) + (heard === 'talk' ? val('duck_db', -14) : 0)) };
+}
+
+// How a shot is heard, in words, and the switch that chooses it. Auto follows the film's mix (the pie on
+// the Project page); the other three are yours, and the shot keeps them when the film is rebuilt.
+const HEARD = { talk: 'speech, with the music dipped', mixed: 'its sound mixed with the music', alone: 'its own sound only, no music', muted: 'muted, over music' };
+function soundSwitch(it, choose) {
+  const opts = [[null, 'Auto', `Follow the film's mix, set on the Project page${!it.sound && it.heard ? ` (now: ${HEARD[it.heard]})` : ''}`],
+    ['muted', 'Muted', 'Only the music is heard'],
+    ['mixed', 'With music', it.role === 'talk' ? 'Its sound, with the music dipped beneath' : 'Its own sound, mixed with the music'],
+    ['alone', 'Own sound only', 'Its own sound at full volume: the music fades out just before and back in just after']];
+  return h('div', { class: 'soundseg', role: 'radiogroup', 'aria-label': 'Its sound' }, ...opts.map(([v, label, about]) =>
+    h('button', { class: (it.sound || null) === v ? 'on' : '', role: 'radio', 'aria-checked': (it.sound || null) === v, title: about,
+      onclick: () => { if ((it.sound || null) !== v) choose(v); } }, label)));
 }
 
 // Make a player ready at a shot's moment without playing it.
@@ -2310,15 +2323,15 @@ function drawTimeline(page) {
   items.forEach((it, i) => {
     track.append(h('div', { class: `tl-clip ${it.role} ${it.manual ? 'locked' : ''} ${it.id === TL.sel ? 'sel' : ''}`, dataset: { i },
       style: `left:${x(starts[i])}px;width:${Math.max(3, x(dur(it)) - 1)}px;background-image:url("${it.thumb ? `/${it.thumb}` : `/api/quickthumb/${it.media_id}`}")`,
-      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}${it.own_sound && it.has_audio ? ' · its own sound only, no music' : it.mixed ? ' · its sound mixed with the music' : ''}${it.moment && !it.moment.startsWith('around ') ? ` · ${it.moment}` : ''}` },
+      title: `${it.name} · ${fmtSecs(dur(it))}${it.role === 'talk' ? ' · speech' : it.role === 'photo' ? ' · photo' : ''}${it.quiet ? ' · music only: its own sound would cut someone off' : ''}${it.kind === 'video' && it.heard ? ` · ${HEARD[it.heard]}` : ''}${it.moment && !it.moment.startsWith('around ') ? ` · ${it.moment}` : ''}` },
       h('i', { class: 'tl-h l' }), h('i', { class: 'tl-h r' }),
       ...(it.covers || []).map(cv => h('b', { class: 'tl-cover', title: 'Cutaway: these pictures are shown while the words carry on',
         style: `left:${x(cv.at)}px;width:${Math.max(2, x(cv.src_out - cv.src_in))}px;background-image:url("/api/quickthumb/${cv.media_id}")` })),
       h('span', { class: 'tl-tag' }, `${it.anchor === 'start' ? '⇤ ' : it.anchor === 'end' ? '⇥ ' : it.manual ? '🔒 ' : ''}${fmtSecs(dur(it))}`)));
   });
   const music = h('div', { class: 'tl-music', title: 'Music, dipping where someone speaks and stopping under shots heard on their own' },
-    ...items.map((it, i) => (it.own_sound && it.has_audio ? h('i', { class: 'off', style: `left:${x(starts[i])}px;width:${x(dur(it))}px` })
-      : it.role === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
+    ...items.map((it, i) => (it.heard === 'alone' ? h('i', { class: 'off', style: `left:${x(starts[i])}px;width:${x(dur(it))}px` })
+      : it.heard === 'talk' ? h('i', { style: `left:${x(starts[i])}px;width:${x(dur(it))}px` }) : null)));
   inner.append(ruler, evRow, track, music, h('div', { class: 'tl-playhead' }));
   const scroll = h('div', { class: 'tl-scroll', tabIndex: 0 }, inner);
   const inspect = h('div', { class: 'card', id: 'tlInspect', style: 'margin-top:14px' });
@@ -2353,7 +2366,7 @@ function drawTimeline(page) {
       h('img', { src: sel.thumb ? `/${sel.thumb}` : `/api/quickthumb/${sel.media_id}`, alt: '' }),
       h('div', {},
         h('div', { class: 'name' }, sel.name),
-        h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.own_sound && sel.has_audio ? 'its own sound only, no music' : sel.role === 'talk' ? 'speech' : sel.role === 'photo' ? 'photo' : sel.mixed ? 'its sound mixed with the music' : 'muted, over music'}`),
+        h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.kind === 'video' ? HEARD[sel.heard] || 'video' : 'photo'}${sel.sound ? ' (your choice)' : ''}`),
         h('div', { class: 'small', style: 'margin:6px 0' }, sel.kind === 'video'
           ? `Uses ${fmtClock(sel.src_in)} to ${fmtClock(sel.src_out)} of a ${fmtDur(sel.media_duration)} clip (${fmtSecs(dur(sel))}); at ${fmtDur(starts[i])} in the film.`
           : `Shown for ${fmtSecs(dur(sel))}, at ${fmtDur(starts[i])} in the film.`),
@@ -2363,11 +2376,12 @@ function drawTimeline(page) {
           sel.kind === 'video' ? nudge('Start ½s sooner', -0.5, 0) : null,
           sel.kind === 'video' ? nudge('Start ½s later', 0.5, 0) : null,
           nudge('End ½s sooner', 0, -0.5), nudge('End ½s later', 0, 0.5)),
+        sel.has_audio ? h('div', { class: 'tl-sound' }, h('span', { class: 'dim small' }, 'Its sound '),
+          soundSwitch(sel, sound => tlApply(api('/api/edit/sound', { id: sel.id, sound })))) : null,
         h('div', { class: 'btns', style: 'margin-top:6px' },
           h('button', { onclick: () => { tlpSeek(starts[i]); tlpPlay(); } }, '▶ Play from here'),
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
-          sel.has_audio ? h('button', { class: sel.own_sound ? 'on' : '', title: 'Hear only this video\'s own sound, at full volume: the music fades out before it and back in after',
-            onclick: () => tlApply(api('/api/edit/sound', { id: sel.id, own_sound: !sel.own_sound })) }, sel.own_sound ? '♫ Put the music back' : '🔇 No music over this') : null,
+
           h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
           h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),
           h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')),

@@ -43,9 +43,7 @@ class Shot:
     # path, kind, media_id, width, height, fps, media_duration, src_in, and `at` / `frames`
     # (where in this shot it starts, and for how long, in frames).
     covers: list = field(default_factory=list)
-    quiet: bool = False  # its own sound would cut someone off: only the music plays
-    own_sound: bool = False  # you asked for only its own sound: at full level, with the music faded out
-    mixed: bool = False  # video over music whose own sound is heard with the music (see edit.mixed_ids); otherwise muted
+    heard: str = "muted"  # how its sound is heard: 'talk' | 'mixed' | 'alone' | 'muted' (see edit.hearing)
 
 
 # ---------------------------------------------------------------- output choices
@@ -122,8 +120,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
         n = round(float(proj.settings["start_card_seconds"]) * fps)
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "start", size)), 0.0, n, at))
         at += n
-    quiet = edit.quiet_ids(con, rows)
-    mixed = edit.mixed_ids(con, rows, proj.settings, quiet)
+    heard = edit.hearing(con, rows, proj.settings)
     cover_media = {}
     wanted = {cv["media_id"] for r in rows for cv in edit.covers_of(r)}
     if wanted:
@@ -142,7 +139,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
                            "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length})
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
                           r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"],
-                          covers=covers, quiet=r["id"] in quiet and not r["own_sound"], own_sound=bool(r["own_sound"]), mixed=r["id"] in mixed))
+                          covers=covers, heard=heard[r["id"]]))
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
@@ -330,13 +327,13 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
     alone: list[tuple[float, float]] = []  # shots heard on their own, with no music
     for i, s in enumerate(shots):
         t0, t1 = s.start / fps, (s.start + s.frames) / fps
-        if s.own_sound and s.has_audio:
+        if s.heard == "alone":
             alone.append((t0, t1))
-        elif s.role == "talk":
+        elif s.heard == "talk":
             talk.append((t0, t1))
-        if s.has_audio and not s.quiet and (s.role == "talk" or s.own_sound or s.mixed):
+        if s.has_audio and s.heard != "muted":
             seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
-            if s.own_sound and s.role != "talk":  # a recital, a song: one steady gain keeps its loud and soft parts
+            if s.heard == "alone" and s.role != "talk":  # a recital, a song: one steady gain keeps its loud and soft parts
                 gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_boost_db=12.0, max_cut_db=40.0)
             elif s.role == "talk":  # level all the way through: no word too quiet, no shriek too loud
                 seg, gain = audio.level(seg, float(st["speech_db"])), 1.0

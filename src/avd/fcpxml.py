@@ -111,8 +111,8 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
             start = ft(start_frames, source_frame)
             clip = ET.SubElement(spine, "asset-clip", ref=aid, offset=offset, name=Path(s.path).name, start=start,
                                  duration=duration, format=fid, tcFormat="NDF")
-            if s.has_audio and s.role != "talk" and not s.own_sound:
-                ET.SubElement(clip, "adjust-volume", amount=broll_db if s.mixed and not s.quiet else "-96dB")
+            if s.has_audio and s.heard in ("mixed", "muted"):  # speech and shots heard alone stay at full level
+                ET.SubElement(clip, "adjust-volume", amount=broll_db if s.heard == "mixed" else "-96dB")
             clip_start = start
         else:
             clip = ET.SubElement(spine, "video", ref=aid, offset=offset, name=Path(s.path).name, start="0s", duration=duration)

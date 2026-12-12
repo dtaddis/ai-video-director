@@ -307,3 +307,14 @@ table.considered tr.chosen td { color: var(--ink); } table.considered tr:not(.ch
 .pie-row { display: grid; grid-template-columns: 14px 44px 1fr; gap: 8px; align-items: baseline; }
 .pie-row .sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
 .pie-row b { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A shot's sound: Auto, Muted, With music, Own sound only */
+.soundseg { display: inline-flex; flex: none; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.soundseg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); background: var(--raised); white-space: nowrap; }
+.soundseg button:last-child { border-right: 0; }
+.soundseg button.on { background: var(--ink); color: var(--bg); }
+.tl-sound { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.lb-info .soundseg { display: grid; grid-template-columns: 1fr 1fr; }
+.lb-info .soundseg button { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.lb-info .soundseg button:nth-child(2n) { border-right: 0; }
+.lb-info .soundseg button:nth-child(n+3) { border-bottom: 0; }
