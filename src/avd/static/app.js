@@ -2012,6 +2012,47 @@ async function renderTimeline() {
   drawTimeline(page);
 }
 
+// A right-click menu. Each entry is { label, keys, run, bad, disabled }, or '-' for a divider.
+// It closes on a choice, a click elsewhere, Escape, scrolling or leaving the window.
+function contextMenu(e, entries) {
+  e.preventDefault();
+  closeMenu();
+  const menu = h('div', { class: 'ctxmenu', role: 'menu' },
+    ...entries.map(en => en === '-' ? h('hr', {}) : h('button', { role: 'menuitem', class: en.bad ? 'bad' : '', disabled: en.disabled,
+      onclick: () => { closeMenu(); en.run(); } }, h('span', {}, en.label), en.keys ? h('kbd', {}, en.keys) : null)));
+  document.body.append(menu);
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(e.clientX, innerWidth - r.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(e.clientY, innerHeight - r.height - 4))}px`;
+  const items = [...menu.querySelectorAll('button:not(:disabled)')];
+  if (items[0]) items[0].focus();
+  menu.addEventListener('keydown', ev => {
+    const k = items.indexOf(document.activeElement);
+    if (ev.key === 'ArrowDown') items[(k + 1) % items.length].focus();
+    else if (ev.key === 'ArrowUp') items[(k - 1 + items.length) % items.length].focus();
+    else if (ev.key === 'Escape' || ev.key === 'Tab') closeMenu();
+    else return;
+    ev.preventDefault();
+  });
+  const away = ev => { if (!menu.contains(ev.target)) closeMenu(); };
+  setTimeout(() => {
+    addEventListener('pointerdown', away, true);
+    addEventListener('scroll', closeMenu, true);
+    addEventListener('blur', closeMenu);
+    addEventListener('resize', closeMenu);
+  });
+  closeMenu.done = () => {
+    removeEventListener('pointerdown', away, true);
+    removeEventListener('scroll', closeMenu, true);
+    removeEventListener('blur', closeMenu);
+    removeEventListener('resize', closeMenu);
+    menu.remove();
+  };
+}
+function closeMenu() {
+  if (closeMenu.done) { const done = closeMenu.done; closeMenu.done = null; done(); }
+}
+
 async function tlApply(promise) {
   try { TL.data = await promise; } catch (err) { toast(err.message); return; }
   F.data = TL.data;
@@ -2256,6 +2297,7 @@ document.addEventListener('keydown', e => {
 function drawTimeline(page) {
   const { items, events } = TL.data;
   const keepScroll = $('.tl-scroll') ? $('.tl-scroll').scrollLeft : 0;
+  const keepFocus = !!$('.tl-scroll') && $('.tl-scroll').contains(document.activeElement);  // so Delete and Ctrl+D carry on working
   // The player stays put while the rest is redrawn, so zooming or editing does not interrupt it.
   let head = page.querySelector(':scope > .tl-head'), body = page.querySelector(':scope > .tl-body');
   const fresh = !head;
@@ -2265,7 +2307,7 @@ function drawTimeline(page) {
     page.replaceChildren(head, tlpMonitor(), body);
   }
   head.replaceChildren(h('h2', {}, 'Timeline'),
-    h('p', { class: 'hint' }, 'The film from left to right. Press Play (or Space) to watch it; click the time ruler to jump. Drag a shot sideways to slide it earlier or later; drag either end to trim it; click it to lock, adjust or remove it. ',
+    h('p', { class: 'hint' }, 'The film from left to right. Press Play (or Space) to watch it; click the time ruler to jump. Drag a shot sideways to slide it earlier or later; drag either end to trim it; click it to lock, adjust or remove it; right-click it for more, such as Duplicate, to use two parts of one clip. ',
       'Anything you move or trim is locked in place. When you have made your changes, Rebuild fills the rest of the film around them.'));
   body.replaceChildren();
   TLP.root.hidden = !items.length;
@@ -2337,6 +2379,7 @@ function drawTimeline(page) {
   const inspect = h('div', { class: 'card', id: 'tlInspect', style: 'margin-top:14px' });
   body.append(scroll, inspect);
   scroll.scrollLeft = keepScroll;
+  if (keepFocus) scroll.focus({ preventScroll: true });
 
   // Click or drag along the ruler to move the playhead.
   let scrubbing = false;
@@ -2355,7 +2398,10 @@ function drawTimeline(page) {
   }
 
   // What is selected, and what can be done with it.
-  const select = id => { TL.sel = id; drawTimeline(page); };
+  const select = id => { TL.sel = id; drawTimeline(page); $('.tl-scroll').focus({ preventScroll: true }); };
+  const refocus = () => { const sc = $('.tl-scroll'); if (sc) sc.focus({ preventScroll: true }); };
+  const duplicate = it => tlApply(api('/api/edit/duplicate', { id: it.id }).then(d => { TL.sel = d.added; return d; })).then(refocus);
+  const remove = it => { TL.sel = null; tlApply(api('/api/edit/remove', { id: it.id, never: false })).then(refocus); };
   if (!sel) {
     inspect.append(h('span', { class: 'dim' }, 'Click a shot to see it here.'));
   } else {
@@ -2383,7 +2429,8 @@ function drawTimeline(page) {
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
 
           h('button', { onclick: () => openTrim(sel) }, 'Adjust precisely…'),
-          h('button', { onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); } }, 'Take out of the film'),
+          h('button', { onclick: () => duplicate(sel), title: 'A copy just in front of it, to trim to another part of the clip (Ctrl+D)' }, 'Duplicate'),
+          h('button', { onclick: () => remove(sel) }, 'Take out of the film'),
           h('button', { class: 'bad', onclick: () => { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: true })); } }, 'Never use this')),
         (sel.covers || []).length ? h('div', { class: 'tl-covers' },
           h('div', { class: 'dim small', style: 'margin:10px 0 4px' }, 'Cutaways: pictures shown while the words carry on'),
@@ -2399,7 +2446,7 @@ function drawTimeline(page) {
   let drag = null;
   track.addEventListener('pointerdown', e => {
     const el = e.target.closest('.tl-clip');
-    if (!el) return;
+    if (!el || e.button !== 0) return;
     const i = +el.dataset.i;
     const it = items[i];
     const edge = e.target.classList.contains('tl-h') ? (e.target.classList.contains('l') ? 'l' : 'r') : null;
@@ -2441,6 +2488,18 @@ function drawTimeline(page) {
     const to = items.filter((o, k) => k !== i && !o.anchor && starts[k] + dur(o) / 2 < centre).length;
     tlApply(api('/api/edit/move', { id: it.id, to }));
   });
+  // Right-click a shot: it is selected, and a menu offers what can be done to it.
+  track.addEventListener('contextmenu', e => {
+    const el = e.target.closest('.tl-clip');
+    if (!el) return;
+    const it = items[+el.dataset.i];
+    if (TL.sel !== it.id) select(it.id);
+    contextMenu(e, [
+      { label: 'Duplicate', keys: 'Ctrl+D', run: () => duplicate(it) },
+      '-',
+      { label: 'Remove', keys: 'Del', run: () => remove(it) },
+    ]);
+  });
   scroll.addEventListener('wheel', e => {
     if (!e.ctrlKey) return;
     e.preventDefault();
@@ -2449,7 +2508,8 @@ function drawTimeline(page) {
   scroll.addEventListener('keydown', e => {
     if (!sel) return;
     const i = items.indexOf(sel);
-    if (e.key === 'Delete') { TL.sel = null; tlApply(api('/api/edit/remove', { id: sel.id, never: false })); }
+    if (e.key === 'Delete') remove(sel);
+    else if (e.key.toLowerCase() === 'd' && (e.ctrlKey || e.metaKey)) duplicate(sel);
     else if (e.key === 'ArrowRight' && i < items.length - 1) select(items[i + 1].id);
     else if (e.key === 'ArrowLeft' && i > 0) select(items[i - 1].id);
     else return;

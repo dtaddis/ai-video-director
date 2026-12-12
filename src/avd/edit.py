@@ -813,6 +813,34 @@ def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | N
     return cur.lastrowid
 
 
+def duplicate(con: sqlite3.Connection, item_id: int) -> int | None:
+    """Put a copy of a shot just in front of it, so two parts of one clip can be used: trim each
+    to its part. Both are locked, so rebuilding keeps them. The opening or closing place stays
+    with the original; a copy of the opening shot follows it. Returns the copy's id."""
+    rows = load(con)
+    src = next((r for r in rows if r["id"] == item_id), None)
+    if src is None:
+        return None
+    cur = con.execute(
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, sound) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)",
+        (src["pos"], src["media_id"], src["role"], src["src_in"], src["src_out"], src["event_id"], src["score"],
+         src["order_at"], src["covers"], src["moment"], src["sound"]))
+    copy = cur.lastrowid
+    con.execute("UPDATE edit_items SET manual = 1 WHERE id = ?", (item_id,))
+    # Where it goes among the shots that have no fixed place.
+    free = [r for r in rows if not r["anchor"]]
+    if src["anchor"] == "start":
+        to = 0
+    elif src["anchor"] == "end":
+        to = len(free)
+    else:
+        to = next(k for k, r in enumerate(free) if r["id"] == item_id)
+    move(con, copy, to)
+    reorder(con)  # also when there was nothing to slide it between
+    return copy
+
+
 def move(con: sqlite3.Connection, item_id: int, to_index: int) -> None:
     """Slide a shot to another place in the film. It is locked there: it now sorts as if it had
     been taken between its new neighbours, so rebuilding the film keeps it where you put it."""

@@ -41,6 +41,35 @@ def test_build_adjust_and_remove(client):
     assert client.post("/api/edit/remove", json={"id": 99999}).status_code == 404
 
 
+def test_a_shot_can_be_duplicated_to_use_two_parts_of_it(client):
+    items = client.post("/api/edit/build", json={"target_minutes": 0.5}).json()["items"]
+    k, clip = next((k, i) for k, i in enumerate(items) if i["role"] == "broll" and 0 < k < len(items) - 1)
+    out = client.post("/api/edit/duplicate", json={"id": clip["id"]}).json()
+    after, new = out["items"], out["added"]
+    assert len(after) == len(items) + 1
+    ids = [i["id"] for i in after]
+    assert ids[k] == new and ids[k + 1] == clip["id"]  # the copy is just in front of it
+    assert ids[:k] == [i["id"] for i in items[:k]] and ids[k + 2:] == [i["id"] for i in items[k + 1:]]
+    copy, orig = after[k], after[k + 1]
+    assert (copy["media_id"], copy["src_in"], copy["src_out"]) == (orig["media_id"], orig["src_in"], orig["src_out"])
+    assert copy["manual"] and orig["manual"]
+
+    # Trim each to its own part; rebuilding keeps both, in that order.
+    mid = (orig["src_in"] + orig["src_out"]) / 2
+    client.post("/api/edit/item", json={"id": new, "src_in": orig["src_in"], "src_out": mid})
+    client.post("/api/edit/item", json={"id": orig["id"], "src_in": mid, "src_out": orig["src_out"]})
+    rebuilt = [i for i in client.post("/api/edit/build", json={}).json()["items"] if i["media_id"] == clip["media_id"]]
+    assert [(i["src_in"], i["src_out"]) for i in rebuilt] == [(orig["src_in"], mid), (mid, orig["src_out"])]
+
+    # A copy of the opening shot follows it, and does not open the film itself.
+    first = after[0]["id"]
+    client.post("/api/edit/lock", json={"id": first, "anchor": "start"})
+    out = client.post("/api/edit/duplicate", json={"id": first}).json()
+    assert [i["id"] for i in out["items"][:2]] == [first, out["added"]]
+    assert out["items"][0]["anchor"] == "start" and not out["items"][1]["anchor"]
+    assert client.post("/api/edit/duplicate", json={"id": 99999}).status_code == 404
+
+
 def test_settings_export_and_outputs(client):
     saved = client.post("/api/settings", json={"end_text": "Merry Christmas 2026!\nfrom us", "start_card": True}).json()
     assert saved["end_text"] == "Merry Christmas 2026!\nfrom us" and saved["start_card"] is True and saved["end_card"] is True

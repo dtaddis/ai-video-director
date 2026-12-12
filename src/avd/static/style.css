@@ -318,3 +318,11 @@ table.considered tr.chosen td { color: var(--ink); } table.considered tr:not(.ch
 .lb-info .soundseg button { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .lb-info .soundseg button:nth-child(2n) { border-right: 0; }
 .lb-info .soundseg button:nth-child(n+3) { border-bottom: 0; }
+
+/* Right-click menu */
+.ctxmenu { position: fixed; z-index: 100; min-width: 190px; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
+.ctxmenu button { display: flex; width: 100%; justify-content: space-between; gap: 18px; background: none; border: 0; border-radius: 5px; padding: 6px 10px; text-align: left; }
+.ctxmenu button:hover, .ctxmenu button:focus-visible { background: var(--line); outline: none; }
+.ctxmenu button.bad { color: var(--bad); }
+.ctxmenu kbd { font: inherit; font-size: 12px; color: var(--dim); }
+.ctxmenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }

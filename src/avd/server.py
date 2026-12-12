@@ -135,6 +135,10 @@ class ProjectFile(BaseModel):
     replace: bool = False
 
 
+class ItemId(BaseModel):
+    id: int
+
+
 class ItemRemove(BaseModel):
     id: int
     never: bool = False  # also mark the whole file "don't use"
@@ -1230,6 +1234,18 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         c = con()
         media_row(c, body.media_id)
         new_id = edit.add_media(c, proj().settings, body.media_id)
+        out = edit_payload(c)
+        out["added"] = new_id
+        c.close()
+        return out
+
+    @app.post("/api/edit/duplicate")
+    def duplicate_item(body: ItemId):
+        """Put a copy of a shot just in front of it, to use two parts of the same clip."""
+        c = con()
+        new_id = edit.duplicate(c, body.id)
+        if new_id is None:
+            raise HTTPException(404, "That shot is no longer in the film.")
         out = edit_payload(c)
         out["added"] = new_id
         c.close()
