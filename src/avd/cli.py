@@ -615,6 +615,70 @@ def direct(project: ProjectOpt = None):
     console.print(f"Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
 
 
+REVISE_STAGES = [("ask", "Reading the cut and what you asked for", 0.9), ("build", "Making the changes", 0.1)]
+
+
+@app.command()
+def revise(
+    request: Annotated[Optional[str], typer.Argument(help='The changes, in words: "Bring back the shot of the candles being blown out".')] = None,
+    from_file: Annotated[Optional[Path], typer.Option("--from-file", help="Read the changes from this text file instead.")] = None,
+    project: ProjectOpt = None,
+):
+    """Change the cut you have by saying what you want: a shot brought back, something shown at a
+    particular time, a shot taken out or moved. Only those changes are made; the rest of the film
+    stays as it is. Its progress shows on the Film tab, like Direct's."""
+    import json
+
+    from . import edit
+    from . import revise as revise_mod
+    from .runstatus import Status
+
+    if from_file is not None:
+        request = from_file.read_text(encoding="utf-8")
+    request = (request or "").strip()
+    if not request:
+        console.print("[red]Say what to change.[/red]")
+        raise typer.Exit(1)
+    proj = _open(project)
+    path = proj.root / "output" / "direct.json"
+    # What the film's last Direct decided stays on show beside the changes made since.
+    try:
+        before = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = {}
+    keepawake.hold()
+    st = Status(path, REVISE_STAGES, say=console.print, revising=True, summary=before.get("summary"))  # kept if it stops
+    st.notes = list((before.get("notes") or [])[-80:])
+    lock = RunLock(proj.root)
+    if not lock.acquire():
+        console.print("[red]Another run is already working on this project.[/red]")
+        raise typer.Exit(1)
+    con = db.connect(proj.db_path)
+    try:
+        st.enter("ask")
+        st.note(f"You asked: {request}")
+
+        def progress(part: float, message: str) -> None:
+            if part >= 0.9 and st.stage == "ask":
+                st.enter("build")
+            st.write(part, message)
+
+        done = revise_mod.revise(con, proj.settings, request, progress, st.note)
+        s = edit.stats(edit.load(con))
+        st.note(f"The film: {s['seconds'] / 60:.1f} minutes in {s['items']} shots")
+    except Exception as exc:
+        st.fail(exc)
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    finally:
+        con.close()
+        archive.mark_unsaved(proj.root)
+        lock.release()
+    st.finish(**{**(before.get("summary") or {}), "minutes": s["seconds"] / 60, "shots": s["items"],
+                 "revised": {"asked": request, **done}})
+    console.print(f"{done['made']} changes made. Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
+
+
 @app.command()
 def save(
     project: ProjectOpt = None,

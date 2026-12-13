@@ -92,7 +92,8 @@ class MergeRequest(BaseModel):
 
 
 class RunAction(BaseModel):
-    action: str  # 'start' | 'stop'
+    action: str  # 'start' | 'stop'; for Direct also 'revise', with the changes asked for in `request`
+    request: str | None = None
 
 
 class BuildRequest(BaseModel):
@@ -133,6 +134,10 @@ class DroppedFolder(BaseModel):
 class ProjectFile(BaseModel):
     path: str | None = None
     replace: bool = False
+
+
+class OutputName(BaseModel):
+    name: str  # a file in the project's output folder
 
 
 class ItemId(BaseModel):
@@ -1255,15 +1260,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def remove_item(body: ItemRemove):
         """Take a shot out of the film and remember not to offer that moment again."""
         c = con()
-        row = c.execute("SELECT * FROM edit_items WHERE id = ?", (body.id,)).fetchone()
-        if row is None:
+        if not edit.remove(c, body.id, body.never):
             raise HTTPException(404, "That shot is no longer in the film.")
-        c.execute("INSERT INTO edit_rejects (media_id, src_in, src_out) VALUES (?, ?, ?)", (row["media_id"], row["src_in"], row["src_out"]))
-        c.execute("DELETE FROM edit_items WHERE id = ?", (body.id,))
-        if body.never:
-            c.execute("UPDATE media SET choice = 'exclude' WHERE id = ?", (row["media_id"],))
-            c.execute("DELETE FROM edit_items WHERE media_id = ?", (row["media_id"],))
-        c.commit()
         out = edit_payload(c)
         c.close()
         return out
@@ -1386,20 +1384,45 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
     def do_smart(body: RunAction):
         p = proj()
         run = state.get("direct")
-        if body.action == "start":
+        if body.action in ("start", "revise"):
             if run is not None and run.poll() is None:
                 raise HTTPException(409, "It is already running.")
             if why := other_run("direct"):
                 raise HTTPException(409, why)
-            c = con()
-            s = pipeline.summary(c)
-            c.close()
-            if not s["visual_done"] or not s["events"]:
-                raise HTTPException(400, "Scan the footage first, on the Scan tab: Direct decides from what the scan found.")
-            (p.root / "output").mkdir(parents=True, exist_ok=True)
-            (p.root / "output" / "direct.json").write_text(json.dumps({"fraction": 0.0, "message": "Starting", "running": True}), encoding="utf-8")
-            log = open(p.root / "output" / "direct.log", "w", encoding="utf-8")
-            state["direct"] = subprocess.Popen([sys.executable, "-m", "avd", "direct", "--project", str(p.root)],
+            out = p.root / "output"
+            out.mkdir(parents=True, exist_ok=True)
+            if body.action == "revise":
+                # Changes to the cut you have, asked for in words: only those are made.
+                request = (body.request or "").strip()
+                if not request:
+                    raise HTTPException(400, "Say what to change first.")
+                if len(request) > 4000:
+                    raise HTTPException(400, "That is a lot to change at once: ask for a few changes at a time.")
+                c = con()
+                shots = c.execute("SELECT COUNT(*) FROM edit_items").fetchone()[0]
+                c.close()
+                if not shots:
+                    raise HTTPException(400, "There is no cut to change yet. Direct the film first.")
+                (out / "revise.txt").write_text(request, encoding="utf-8")
+                cmd = ["revise", "--from-file", str(out / "revise.txt")]
+                # What the last Direct decided is kept in the file, for the change to carry forward.
+                try:
+                    before = json.loads((out / "direct.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    before = {}
+                starting = {"summary": before.get("summary"), "notes": before.get("notes") or [],
+                            "fraction": 0.0, "message": "Starting", "running": True, "revising": True}
+            else:
+                c = con()
+                s = pipeline.summary(c)
+                c.close()
+                if not s["visual_done"] or not s["events"]:
+                    raise HTTPException(400, "Scan the footage first, on the Scan tab: Direct decides from what the scan found.")
+                cmd = ["direct"]
+                starting = {"fraction": 0.0, "message": "Starting", "running": True}
+            (out / "direct.json").write_text(json.dumps(starting), encoding="utf-8")
+            log = open(out / "direct.log", "w", encoding="utf-8")
+            state["direct"] = subprocess.Popen([sys.executable, "-m", "avd", *cmd, "--project", str(p.root)],
                                                stdout=log, stderr=subprocess.STDOUT, cwd=str(workspace))
         elif body.action == "stop":
             if run is not None and run.poll() is None:
@@ -1504,6 +1527,21 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         if target.parent != base or not target.is_file():
             raise HTTPException(404)
         return FileResponse(target)
+
+    @app.post("/api/output/show")
+    def show_output(body: OutputName):
+        """Open the project's output folder in Explorer (or Finder), with this file picked out."""
+        base = (proj().root / "output").resolve()
+        target = (base / body.name).resolve()
+        if target.parent != base or not target.is_file():
+            raise HTTPException(404, "That file is no longer in the output folder.")
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", f"/select,{target}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(base)])
+        return {"shown": target.name}
 
     app.mount("/", NoCacheStatic(directory=STATIC, html=True), name="static")
     return app

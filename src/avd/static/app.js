@@ -1355,7 +1355,7 @@ function ask(message, buttons, prompt) {
     const input = prompt ? h('input', { type: 'text', placeholder: prompt, style: 'width:100%;margin-top:10px' }) : null;
     const close = value => { box.remove(); resolve(value); };
     const box = h('div', { class: 'modal' }, h('div', { class: 'modal-box', role: 'dialog', 'aria-modal': 'true' },
-      h('p', { style: 'margin:0' }, message), input,
+      typeof message === 'string' ? h('p', { style: 'margin:0' }, message) : message, input,
       h('div', { class: 'toolbar', style: 'margin:16px 0 0;justify-content:flex-end' }, ...buttons.map((label, i) =>
         h('button', { class: i === 0 ? 'primary' : '', onclick: () => close(/cancel/i.test(label) ? null : (input ? input.value.trim() || null : label)) }, label)))));
     document.body.append(box);
@@ -1780,6 +1780,7 @@ async function pollSmart() {
   const wasRunning = F.smartRunning;
   F.smartRunning = r.running;
   if (wasRunning && !r.running && r.done) {  // it finished while we watched: show the new film
+    if (r.revising) F.changes = '';  // those changes are made
     try { F.data = await api('/api/edit'); } catch { /* keep what we have */ }
     drawFilm($('.page'));
     pollRender();
@@ -1800,7 +1801,7 @@ function drawSmart(r) {
   const lastLevel = LEVELS.find(l => l.key === (r.scan || {}).level);  // the level the last scan ran at, if it ran from the Scan tab
   const facts = `${lastLevel ? `From a ${lastLevel.name.toLowerCase()} scan` : 'Scanned so far'}: ${num(r.described)} of ${num(total)} clips and photos watched · ${num(r.looked || 0)} looked at closely · ${num(r.people || 0)} people · ${num(r.voices)} voices · ${num(r.events)} events read`;
   if (r.running) {
-    box.replaceChildren(...runView(r, 'What it has decided so far, and why',
+    box.replaceChildren(...runView(r, r.revising ? 'What it is changing, and why' : 'What it has decided so far, and why',
       async () => { try { await api('/api/smart', { action: 'stop' }); } catch (err) { toast(err.message); } pollSmart(); }));
     return;
   }
@@ -1810,16 +1811,41 @@ function drawSmart(r) {
     : sc.files_left ? h('div', { class: 'small dim', style: 'margin:0 0 8px' }, `${num(sc.files_left)} scanning steps are still to do on the Scan tab; Direct leaves those files out until they are scanned.`)
     : '';
   const sum = r.summary;
+  const run = async (body, after) => {
+    try { drawSmart(await api('/api/smart', body)); F.smartRunning = true; if (after) after(); } catch (err) { toast(err.message); }
+    F.smartTimer = setTimeout(pollSmart, 1500);
+  };
+  // Once there is a cut, changes to it can be asked for in words: only those are made, and the
+  // rest of the film stays as it is. Directing again plans the whole film afresh.
+  const hasCut = !!(F.data && (F.data.items || []).length);
+  const makeBtn = h('button', { class: 'big', disabled: !(F.changes || '').trim() || !!sc.running,
+    title: 'Changes only what you ask for; every other shot stays where it is',
+    onclick: () => run({ action: 'revise', request: F.changes || '' }) }, 'Make these changes');
+  const changes = hasCut ? h('div', { class: 'changes' },
+    h('textarea', { rows: 2, value: F.changes || '', 'aria-label': 'Changes to make to this cut',
+      placeholder: 'Changes to this cut, in your own words. "Bring back the shot of Sam blowing out the candles." "At 2:30, show the view from the top of the hill." "Take out the second car journey."',
+      oninput: e => { F.changes = e.target.value; makeBtn.disabled = !e.target.value.trim() || !!sc.running; },
+      onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !makeBtn.disabled) makeBtn.click(); } }),
+    makeBtn) : '';
+  const rev = sum && sum.revised;
   box.replaceChildren(scanNote,
     h('div', { class: 'toolbar', style: 'margin:0 0 8px' },
-      h('button', { class: 'primary big', disabled: !!(sc.running || sc.never), onclick: async () => {
-        try { drawSmart(await api('/api/smart', { action: 'start' })); F.smartRunning = true; } catch (err) { toast(err.message); }
-        F.smartTimer = setTimeout(pollSmart, 1500);
-      } }, r.events ? 'Direct the film again' : 'Direct the film'),
+      h('button', { class: 'primary big', disabled: !!(sc.running || sc.never), title: 'Plans the whole film afresh, keeping the shots you locked',
+        onclick: () => run({ action: 'start' }) }, r.events ? 'Direct the film again' : 'Direct the film'),
       h('span', { class: 'dim small' }, facts)),
-    r.error ? h('div', { class: 'small', style: 'color:var(--bad)' }, `It stopped: ${r.message}`) : (r.message && !r.done ? h('div', { class: 'small dim' }, r.message) : ''),
-    sum ? h('div', { class: 'summary' },
-      h('div', {}, `Last time: ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots, from ${num(sum.events)} events, in ${fmtDur(r.elapsed || 0)}. ${num(sum.left_out)} events were left out as routine or empty.`),
+    changes,
+    r.error ? h('div', { class: 'small', style: 'color:var(--bad)' }, `It stopped: ${r.message}`)
+      : r.stopped && r.revising ? h('div', { class: 'small dim' }, 'Stopped before the changes were made.')
+      : (r.message && !r.done ? h('div', { class: 'small dim' }, r.message) : ''),
+    rev ? h('div', { class: 'summary' },
+      h('div', {}, h('b', {}, 'Last changes: '), rev.summary || `${num(rev.made)} ${rev.made === 1 ? 'change' : 'changes'} made.`,
+        ` The film is now ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots.`),
+      rev.unmet && rev.unmet.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Not done: '), rev.unmet.join(' ')) : null,
+      h('div', { class: 'dim small', style: 'margin-top:6px' }, `You asked: ${rev.asked}`),
+      sum.events == null ? h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `What it changed, and why (${(r.notes || []).length} notes)`), feed(r.notes)) : null) : '',
+    sum && sum.events != null ? h('div', { class: 'summary' },
+      h('div', {}, rev ? `When it was last directed: ${num(sum.events)} events weighed; ${num(sum.left_out)} were left out as routine or empty.`
+        : `Last time: ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots, from ${num(sum.events)} events, in ${fmtDur(r.elapsed || 0)}. ${num(sum.left_out)} events were left out as routine or empty.`),
       sum.headline && sum.headline.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Headline events: '), sum.headline.join(' · ')) : null,
       h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `Everything it decided, and why (${(r.notes || []).length} notes)`), feed(r.notes))) : '',
     h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Reading a whole year for the first time takes a while; directing again afterwards is quick, as unchanged events are remembered. `,
@@ -1863,6 +1889,16 @@ function drawRender(r) {
         try {
           const x = await api('/api/edit/export', {});
           $('#exportInfo').textContent = `Timeline written to ${x.fcpxml}. In DaVinci Resolve choose File > Import > Timeline and pick that file.`;
+          const name = x.fcpxml.split(/[\\/]/).pop();
+          const folder = x.fcpxml.slice(0, -name.length - 1);
+          const said = await ask(h('div', {},
+            h('h3', { style: 'margin:0 0 8px' }, `Saved ${name}`),
+            h('div', { class: 'dim small', style: 'word-break:break-all' }, `In ${folder}`),
+            h('p', { class: 'small', style: 'margin:12px 0 0' }, `${num(x.shots)} shots, ${fmtDur(x.seconds)}`,
+              x.music ? `, with the music beside it as ${x.music.split(/[\\/]/).pop()}` : '', '.'),
+            h('p', { class: 'small', style: 'margin:8px 0 0' }, 'In DaVinci Resolve choose File > Import > Timeline and pick that file.')),
+            ['OK', 'Show in folder']);
+          if (said === 'Show in folder') await api('/api/output/show', { name });
         } catch (err) { toast(err.message); }
         e.target.disabled = false;
       } }, 'Export for DaVinci Resolve')),
@@ -1918,61 +1954,85 @@ async function openTrim(item) {
     return;
   }
   const dur = d.duration;
-  const closeUp = dur > 40;
-  const setWindow = whole => { [T.v0, T.v1] = whole || !closeUp ? [0, dur] : [Math.max(0, T.a - 12), Math.min(dur, T.b + 12)]; };
-  setWindow(false);
   const video = explainFailure(h('video', { src: `/file/${d.id}`, controls: true, preload: 'auto' }));
   T.video = video;
   video.addEventListener('loadedmetadata', () => { video.currentTime = T.a; }, { once: true });
-  const bar = h('div', { class: 'trimbar' });
   const label = h('div', { class: 'dim small' });
-  const x = t => `${(100 * (t - T.v0)) / (T.v1 - T.v0)}%`;
-  const drawBar = () => {
-    bar.replaceChildren(
-      ...d.speech.filter(s => s.t1 > T.v0 && s.t0 < T.v1).map(s => h('div', { class: 'said', title: s.text,
-        style: `left:${x(Math.max(s.t0, T.v0))};width:calc(${x(Math.min(s.t1, T.v1))} - ${x(Math.max(s.t0, T.v0))})` })),
-      h('div', { class: 'sel', style: `left:${x(T.a)};width:calc(${x(T.b)} - ${x(T.a)})` }),
-      h('div', { class: 'handle', dataset: { end: 'a' }, style: `left:${x(T.a)}` }),
-      h('div', { class: 'handle', dataset: { end: 'b' }, style: `left:${x(T.b)}` }),
-      h('div', { class: 'playhead', style: `left:${x(Math.min(T.v1, Math.max(T.v0, video.currentTime || T.a)))}` }));
-    label.textContent = `Starts ${fmtClock(T.a)} · ends ${fmtClock(T.b)} · lasts ${fmtSecs(T.b - T.a)}`;
-  };
   const snaps = d.speech.flatMap(s => [Math.max(0, s.t0 - 0.25), Math.min(dur, s.t1 + 0.4)]);
+  const snapped = t => { const near = snaps.find(p => Math.abs(p - t) < 0.2); return near === undefined ? t : near; };
+  const bars = [];
+  const drawBar = () => { for (const b of bars) b.draw(); label.textContent = `Starts ${fmtClock(T.a)} · ends ${fmtClock(T.b)} · lasts ${fmtSecs(T.b - T.a)} · of a ${fmtDur(dur)} clip`; };
   const setEnd = (end, t, snap) => {
-    if (snap) { const near = snaps.find(p => Math.abs(p - t) < 0.2); if (near !== undefined) t = near; }
+    if (snap) t = snapped(t);
     if (end === 'a') T.a = Math.max(0, Math.min(t, T.b - 0.5)); else T.b = Math.min(dur, Math.max(t, T.a + 0.5));
     drawBar();
   };
   T.setEnd = setEnd;
-  const timeAt = e => { const r = bar.getBoundingClientRect(); return T.v0 + (Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))) * (T.v1 - T.v0); };
-  let dragging = null;
-  bar.addEventListener('pointerdown', e => {
-    const t = timeAt(e), span = T.v1 - T.v0, grab = span * (14 / bar.clientWidth);
-    dragging = Math.abs(t - T.a) < grab ? 'a' : Math.abs(t - T.b) < grab ? 'b' : null;
-    if (dragging) { bar.setPointerCapture(e.pointerId); video.pause(); } else { video.currentTime = t; drawBar(); }
-  });
-  bar.addEventListener('pointermove', e => {
-    if (!dragging) return;
-    setEnd(dragging, timeAt(e), true);
-    video.currentTime = dragging === 'a' ? T.a : T.b;  // show the frame you are choosing
-  });
-  bar.addEventListener('pointerup', () => { dragging = null; });
+  // A strip of the clip from v0 to v1: speech in pale blocks, the part used in bright, its ends to drag.
+  // Drag an end to trim, the bright middle to slide the part along, anywhere else to look at that moment.
+  const strip = (span, cls) => {
+    const el = h('div', { class: `trimbar ${cls || ''}` });
+    const marks = h('div', { class: 'trimticks' });
+    const bar = { el, marks, v0: 0, v1: dur, dragging: null };
+    const x = t => `${(100 * (t - bar.v0)) / (bar.v1 - bar.v0)}%`;
+    bar.draw = () => {
+      if (!bar.dragging) [bar.v0, bar.v1] = span();
+      const { v0, v1 } = bar;
+      el.replaceChildren(
+        ...d.speech.filter(s => s.t1 > v0 && s.t0 < v1).map(s => h('div', { class: 'said', title: s.text,
+          style: `left:${x(Math.max(s.t0, v0))};width:calc(${x(Math.min(s.t1, v1))} - ${x(Math.max(s.t0, v0))})` })),
+        h('div', { class: 'sel', style: `left:${x(T.a)};width:calc(${x(T.b)} - ${x(T.a)})` }),
+        h('div', { class: 'handle', style: `left:${x(T.a)}` }),
+        h('div', { class: 'handle', style: `left:${x(T.b)}` }),
+        h('div', { class: 'playhead', style: `left:${x(Math.min(v1, Math.max(v0, video.currentTime || T.a)))}` }));
+      const step = TL_STEPS.find(st => (v1 - v0) / st <= 12) || 600;
+      marks.replaceChildren(...Array.from({ length: Math.floor(v1 / step) - Math.ceil(v0 / step) + 1 }, (_, k) => (Math.ceil(v0 / step) + k) * step)
+        .map(t => h('span', { style: `left:${x(t)}` }, fmtDur(t))));
+    };
+    const timeAt = e => { const r = el.getBoundingClientRect(); return bar.v0 + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * (bar.v1 - bar.v0); };
+    el.addEventListener('pointerdown', e => {
+      const t = timeAt(e), grab = (bar.v1 - bar.v0) * (14 / el.clientWidth);
+      bar.dragging = Math.abs(t - T.a) < grab ? 'a' : Math.abs(t - T.b) < grab ? 'b' : t > T.a && t < T.b ? 'both' : null;
+      if (bar.dragging) { el.setPointerCapture(e.pointerId); video.pause(); bar.from = { t, a: T.a, b: T.b }; } else { video.currentTime = t; drawBar(); }
+    });
+    el.addEventListener('pointermove', e => {
+      if (!bar.dragging) return;
+      const t = timeAt(e);
+      if (bar.dragging === 'both') {
+        const len = bar.from.b - bar.from.a;
+        let a = Math.max(0, Math.min(dur - len, bar.from.a + t - bar.from.t));
+        const sa = snapped(a), sb = snapped(a + len);
+        if (sa !== a) a = sa; else if (sb !== a + len) a = sb - len;
+        T.a = Math.max(0, Math.min(dur - len, a)); T.b = T.a + len;
+        drawBar();
+        video.currentTime = T.a;
+      } else {
+        setEnd(bar.dragging, t, true);
+        video.currentTime = bar.dragging === 'a' ? T.a : T.b;  // show the frame you are choosing
+      }
+    });
+    el.addEventListener('pointerup', () => { bar.dragging = null; drawBar(); });
+    bars.push(bar);
+    return bar;
+  };
+  const whole = strip(() => [0, dur]);
+  // A long clip also gets a close-up of the part used, for trimming to the word.
+  const near = dur > 40 ? strip(() => [Math.max(0, T.a - 12), Math.min(dur, T.b + 12)], 'closeup') : null;
   video.addEventListener('timeupdate', () => {
     if (!video.paused && T.playSel && video.currentTime >= T.b) { video.pause(); T.playSel = false; }
     drawBar();
   });
   const play = () => { T.playSel = true; video.currentTime = T.a; video.play(); };
   T.play = play;
-  const zoomBtn = closeUp ? h('button', { onclick: e => { const whole = e.target.textContent === 'Show the whole clip'; setWindow(whole); e.target.textContent = whole ? 'Show a close-up' : 'Show the whole clip'; drawBar(); } }, 'Show the whole clip') : null;
   box.replaceChildren(
-    h('div', { class: 'lb-stage trimstage' }, video, h('div', { class: 'trimwrap' }, bar, label)),
+    h('div', { class: 'lb-stage trimstage' }, video, h('div', { class: 'trimwrap' }, whole.el, whole.marks, near ? h('div', { class: 'dim small' }, 'Close-up of the part used') : null, near ? near.el : null, near ? near.marks : null, label)),
     h('button', { class: 'lb-close', title: 'Close (Esc)', onclick: close }, '✕'),
     h('aside', { class: 'lb-info' }, ...common,
-      h('p', { class: 'dim small', style: 'margin:0' }, 'Drag either end of the bright stretch, or play the clip and press I for the start and O for the end. ',
+      h('p', { class: 'dim small', style: 'margin:0' }, 'Drag either end of the bright stretch to trim it, or its middle to use another part of the clip; or play the clip and press I for the start and O for the end. ',
         d.speech.length ? 'The paler blocks are speech; the ends snap to them so words are not cut.' : ''),
       h('div', { class: 'btns' }, h('button', { title: 'Shortcut: Space', onclick: play }, 'Play this part'),
         h('button', { title: 'Shortcut: I', onclick: () => setEnd('a', video.currentTime, false) }, 'Start here'),
-        h('button', { title: 'Shortcut: O', onclick: () => setEnd('b', video.currentTime, false) }, 'End here'), zoomBtn),
+        h('button', { title: 'Shortcut: O', onclick: () => setEnd('b', video.currentTime, false) }, 'End here')),
       h('div', { class: 'btns' }, h('button', { class: 'primary', onclick: () => after(api('/api/edit/item', { id: item.id, src_in: T.a, src_out: T.b })) }, 'Save')),
       soundRow, lockRow, lockNote,
       h('div', { class: 'btns' }, h('button', { onclick: remove(false) }, 'Take out of the film'), h('button', { class: 'bad', onclick: remove(true) }, 'Never use this clip')),
@@ -2495,6 +2555,7 @@ function drawTimeline(page) {
     const it = items[+el.dataset.i];
     if (TL.sel !== it.id) select(it.id);
     contextMenu(e, [
+      { label: 'Adjust precisely…', run: () => openTrim(it) },
       { label: 'Duplicate', keys: 'Ctrl+D', run: () => duplicate(it) },
       '-',
       { label: 'Remove', keys: 'Del', run: () => remove(it) },

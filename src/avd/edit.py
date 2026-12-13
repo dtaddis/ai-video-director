@@ -782,9 +782,10 @@ def set_lock(con: sqlite3.Connection, item_id: int, locked: bool | None = None, 
     reorder(con)
 
 
-def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | None:
-    """Put a file into the film now, locked. A photo goes in whole; a video contributes the part
-    you marked, or a few seconds around the moment the vision model found best. Returns the new item's id."""
+def add_media(con: sqlite3.Connection, settings: dict, media_id: int, span: tuple[float, float] | None = None) -> int | None:
+    """Put a file into the film now, locked. A photo goes in whole; a video contributes `span`
+    (seconds into it) when given, else the part you marked, or a few seconds around the moment
+    the vision model found best. Returns the new item's id."""
     m = con.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if m is None:
         return None
@@ -792,7 +793,9 @@ def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | N
         role, t0, t1 = "photo", 0.0, float(settings["photo_seconds"])
     else:
         duration = m["duration"] or 0.0
-        if m["trim_in"] is not None or m["trim_out"] is not None:
+        if span is not None:
+            t0, t1 = span
+        elif m["trim_in"] is not None or m["trim_out"] is not None:
             t0, t1 = m["trim_in"] or 0.0, m["trim_out"] if m["trim_out"] is not None else duration
         else:
             best = None
@@ -811,6 +814,21 @@ def add_media(con: sqlite3.Connection, settings: dict, media_id: int) -> int | N
     con.execute("UPDATE media SET choice = 'pin' WHERE id = ?", (media_id,))
     reorder(con)
     return cur.lastrowid
+
+
+def remove(con: sqlite3.Connection, item_id: int, never: bool = False) -> bool:
+    """Take a shot out of the film and remember not to offer that moment again; with `never`,
+    leave its file out of the film for good. False if the shot is not in the film."""
+    row = con.execute("SELECT * FROM edit_items WHERE id = ?", (item_id,)).fetchone()
+    if row is None:
+        return False
+    con.execute("INSERT INTO edit_rejects (media_id, src_in, src_out) VALUES (?, ?, ?)", (row["media_id"], row["src_in"], row["src_out"]))
+    con.execute("DELETE FROM edit_items WHERE id = ?", (item_id,))
+    if never:
+        con.execute("UPDATE media SET choice = 'exclude' WHERE id = ?", (row["media_id"],))
+        con.execute("DELETE FROM edit_items WHERE media_id = ?", (row["media_id"],))
+    con.commit()
+    return True
 
 
 def duplicate(con: sqlite3.Connection, item_id: int) -> int | None:

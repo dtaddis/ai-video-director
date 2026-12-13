@@ -70,7 +70,7 @@ def test_a_shot_can_be_duplicated_to_use_two_parts_of_it(client):
     assert client.post("/api/edit/duplicate", json={"id": 99999}).status_code == 404
 
 
-def test_settings_export_and_outputs(client):
+def test_settings_export_and_outputs(client, monkeypatch):
     saved = client.post("/api/settings", json={"end_text": "Merry Christmas 2026!\nfrom us", "start_card": True}).json()
     assert saved["end_text"] == "Merry Christmas 2026!\nfrom us" and saved["start_card"] is True and saved["end_card"] is True
     assert client.post("/api/edit/export", json={}).status_code == 400  # nothing built yet
@@ -81,6 +81,16 @@ def test_settings_export_and_outputs(client):
     assert client.get("/output/card-start.png").headers["content-type"] == "image/png"
     assert client.get("/output/../project.json").status_code == 404
     assert client.get("/api/edit/render").json()["running"] is False
+
+    # The saved file can be shown in its folder; nothing outside the output folder can.
+    opened = []
+    monkeypatch.setattr("avd.server.subprocess.Popen", lambda cmd, *a, **k: opened.append(cmd))
+    name = Path(result["fcpxml"]).name
+    assert client.post("/api/output/show", json={"name": name}).json() == {"shown": name}
+    assert len(opened) == 1 and name in " ".join(opened[0])
+    assert client.post("/api/output/show", json={"name": "../project.json"}).status_code == 404
+    assert client.post("/api/output/show", json={"name": "gone.xml"}).status_code == 404
+    assert len(opened) == 1
 
 
 def test_smart_status_voices_and_descriptions(client, film):  # noqa: F811
