@@ -33,7 +33,10 @@ uv run avd app
    *Standard* watches everything, and *Deep* takes hours.
 2. **Direct** hands all of that, as text, to a planning model. It picks the events and moments, and tells you what it
    chose, what it left out and why. For a story film it writes a script from whole spoken passages.
-3. **Render** makes an MP4 with speech levelled and music dipped under it, or exports a timeline (FCPXML) for
+3. **Make these changes** fine-tunes a cut you mostly like. Say what you want in plain words ("Bring back the shot of
+   Sam blowing out the candles", "At 2:30, show the view from the top of the hill") and only those shots change.
+   Nothing is taken out unless you ask, and a time you name is kept.
+4. **Render** makes an MP4 with speech levelled and music dipped under it, or exports a timeline (FCPXML) for
    DaVinci Resolve with every shot still editable.
 
 ![The script it wrote for a tour of Chernobyl](assets/screenshots/script.jpg)
@@ -46,7 +49,7 @@ uv run avd app
 - **Scan** – choose a level, see how long it should take, and watch what it finds.
 - **Library** – browse thousands of files, search spoken words and descriptions, mark *Must use* or *Don't use*.
 - **People** – name people, merge or split look-alikes, and rank them from ★ Star to ○ Extra.
-- **Film** – press *Direct*, follow each decision, read the script, then render or export.
+- **Film** – press *Direct*, follow each decision, ask for changes in words, read the script, then render or export.
 - **Timeline** – play the film, trim, move, lock or remove shots, and *Rebuild* around your changes.
 - **Photos** – the best photos of each day, week, month or year. Off until you tick it at the bottom of the Project tab.
 
