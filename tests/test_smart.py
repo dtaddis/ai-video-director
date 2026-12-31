@@ -156,7 +156,8 @@ def test_voices_are_grouped_and_named_from_who_is_on_screen(film):  # noqa: F811
         who = i % 2  # two voices take turns
         v = centres[who] + 0.3 * rng.normal(size=256)
         v = (v / np.linalg.norm(v)).astype(np.float32)
-        con.execute("INSERT INTO speech (media_id, t0, t1, text, voice) VALUES (?, ?, ?, 'x', ?)", (first, i * 10.0, i * 10.0 + 2.0, v.tobytes()))
+        con.execute("INSERT INTO speech (media_id, t0, t1, text, voice, voice_model) VALUES (?, ?, ?, 'x', ?, ?)",
+                    (first, i * 10.0, i * 10.0 + 2.0, v.tobytes(), voices.PRINT_MODEL))
         if who == 0:  # Robin is on screen whenever the first voice speaks; nobody is when the second does
             con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, person_id) VALUES (?, ?, 0, 0, .1, .1, .9, 80, 1)", (first, i * 10.0 + 1.0))
     con.commit()
@@ -170,6 +171,64 @@ def test_voices_are_grouped_and_named_from_who_is_on_screen(film):  # noqa: F811
     voices.rebuild(con)
     names = {r["name"]: r["suggested"] for r in con.execute("SELECT name, suggested FROM voices")}
     assert names == {"Robin": 1, "Dad": 0}
+
+
+def _say(con, media_id, centre, n, start, rng, model, spread=1.2):
+    """`n` lines in one voice. The spread is that of real short lines: about 0.4 alike."""
+    ids = []
+    for i in range(n):
+        v = centre + spread * rng.normal(size=256)
+        t = start + i * 10.0
+        ids.append(con.execute("INSERT INTO speech (media_id, t0, t1, text, voice, voice_model) VALUES (?, ?, ?, 'x', ?, ?)",
+                               (media_id, t, t + 1.5, (v / np.linalg.norm(v)).astype(np.float32).tobytes(), model)).lastrowid)
+    return ids
+
+
+def test_one_person_saying_most_of_it_does_not_hide_the_others(film):  # noqa: F811
+    proj, con, first = film
+    rng = np.random.default_rng(5)
+    con.execute("DELETE FROM speech")
+    lines = [_say(con, first, rng.normal(size=256), n, 1000.0 * k, rng, voices.PRINT_MODEL) for k, n in enumerate((21, 4, 4))]
+    assert voices.rebuild(con) == 3
+    heard = [{r[0] for r in con.execute(f"SELECT voice_id FROM speech WHERE id IN ({','.join(map(str, ids))})")} for ids in lines]
+    assert heard == [{1}, {2}, {3}] or heard == [{1}, {3}, {2}]
+    # A name outlives its lines being transcribed afresh.
+    voices.set_name(con, 1, "Dad")
+    ids = ",".join(map(str, lines[0]))
+    con.execute(f"INSERT INTO speech (media_id, t0, t1, text, voice, voice_model) SELECT media_id, t0, t1, text, voice, voice_model FROM speech WHERE id IN ({ids})")
+    con.execute(f"DELETE FROM speech WHERE id IN ({ids})")
+    voices.rebuild(con)
+    assert con.execute("SELECT COUNT(*) FROM speech WHERE speaker = 'Dad'").fetchone()[0] == 21
+
+
+def test_prints_from_an_older_model_are_made_again_and_names_kept(film, monkeypatch):  # noqa: F811
+    from avd import speech
+
+    proj, con, first = film
+    rng = np.random.default_rng(6)
+    con.execute("DELETE FROM speech")
+    away = con.execute("INSERT INTO media (path, kind, size, mtime, missing) SELECT path || '.away', kind, size, mtime, 1 FROM media WHERE id = ?", (first,)).lastrowid
+    here = _say(con, first, rng.normal(size=256), 5, 0.0, rng, None)
+    gone = _say(con, away, rng.normal(size=256), 5, 0.0, rng, None)
+    for voice_id, name, ids in ((1, "Dad", here), (2, "Gran", gone)):
+        con.execute("INSERT INTO voices (id, name, suggested, camera) VALUES (?, ?, 0, ?)", (voice_id, name, int(name == "Dad")))
+        con.executemany("UPDATE speech SET voice_id = ?, speaker = ? WHERE id = ?", [(voice_id, name, i) for i in ids])
+    centre = rng.normal(size=256)  # the new model hears Dad quite differently
+    fresh = lambda part: (lambda v: (v / np.linalg.norm(v)).astype(np.float32))(centre + rng.normal(size=256))  # noqa: E731
+    monkeypatch.setattr(voices, "voiceprint", fresh)
+    monkeypatch.setattr(speech, "decode_audio", lambda path: np.zeros(16000 * 60, dtype=np.float32))
+    who = lambda: {(r["name"], r["camera"], r["n"]) for r in con.execute(  # noqa: E731
+        "SELECT v.name, v.camera, COUNT(*) AS n FROM voices v JOIN speech s ON s.voice_id = v.id AND s.speaker = v.name GROUP BY v.id")}
+    assert voices.embed(con) == 5  # only those whose file is here
+    assert voices.rebuild(con) == 2
+    assert who() == {("Dad", 1, 5), ("Gran", 0, 5)}  # Gran's lines keep her name though they can't be heard again yet
+    voices.rebuild(con)
+    assert who() == {("Dad", 1, 5), ("Gran", 0, 5)}
+    con.execute("UPDATE media SET missing = 0 WHERE id = ?", (away,))  # the drive is back
+    centre = rng.normal(size=256)
+    assert voices.embed(con) == 5 and voices.rebuild(con) == 2
+    assert who() == {("Dad", 1, 5), ("Gran", 0, 5)}
+    assert voices.embed(con) == 0  # and nothing is done twice
 
 
 def test_the_director_is_told_the_mood_and_the_cast(film):  # noqa: F811
@@ -195,8 +254,8 @@ def test_the_voice_behind_the_camera_is_never_taken_for_someone_in_shot(film):  
         who = i % 2  # Dad films and talks while Robin, the only one in shot, says nothing; a second voice off screen
         v = centres[who] + 0.3 * rng.normal(size=256)
         text = "Look at the paper!" if who == 0 else "Hello"
-        con.execute("INSERT INTO speech (media_id, t0, t1, text, voice) VALUES (?, ?, ?, ?, ?)",
-                    (first, i * 10.0, i * 10.0 + 2.0, text, (v / np.linalg.norm(v)).astype(np.float32).tobytes()))
+        con.execute("INSERT INTO speech (media_id, t0, t1, text, voice, voice_model) VALUES (?, ?, ?, ?, ?, ?)",
+                    (first, i * 10.0, i * 10.0 + 2.0, text, (v / np.linalg.norm(v)).astype(np.float32).tobytes(), voices.PRINT_MODEL))
         if who == 0:
             con.execute("INSERT INTO faces (media_id, t, x, y, w, h, score, size_px, person_id) VALUES (?, ?, 0, 0, .1, .1, .9, 80, 1)", (first, i * 10.0 + 1.0))
     db.mark_done(con, first, "describe")

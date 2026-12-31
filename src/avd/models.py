@@ -15,10 +15,12 @@ MODELS = {
         f"{_ZOO}/face_detection_yunet/face_detection_yunet_2023mar.onnx",
         "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     ),
+    # Saved under a name of its own: the same URL used to serve a version that never levelled its
+    # input, and a copy of that one may already be in the cache.
     "voice": (
-        "wespeaker_en_voxceleb_resnet34.onnx",
+        "wespeaker_en_voxceleb_resnet34_cmn.onnx",
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx",
-        "5ef208a9da1453335308a6b6f4e6dfbd7e183a38b604de0a57664f45d257fe94",
+        "6928c40c3b5c695352998c261cb6f2250c4e52a991e324c0f63c2e10fe7c31f8",
     ),
     # Tells laughter, shrieks, cheering, crying, paper tearing and 500 other sounds apart (AudioSet's classes).
     "sounds": (

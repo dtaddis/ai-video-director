@@ -204,8 +204,9 @@ def run_speech(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
                 mid, found, heard = fut.result()
                 con.execute("DELETE FROM speech WHERE media_id = ?", (mid,))
                 con.executemany(
-                    "INSERT INTO speech (media_id, t0, t1, text, language, avg_logprob, no_speech_prob, words, voice) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [(mid, s["t0"], s["t1"], s["text"], s["language"], s["avg_logprob"], s["no_speech_prob"], json.dumps(s["words"]), s["voice"])
+                    "INSERT INTO speech (media_id, t0, t1, text, language, avg_logprob, no_speech_prob, words, voice, voice_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(mid, s["t0"], s["t1"], s["text"], s["language"], s["avg_logprob"], s["no_speech_prob"], json.dumps(s["words"]), s["voice"],
+                      voices.PRINT_MODEL if s["voice"] else None)
                      for s in found])
                 db.mark_done(con, mid, "speech")
                 if heard is not None:

@@ -198,6 +198,7 @@ MIGRATIONS = [
     ("edit_items", "order_at", "TEXT"),
     ("speech", "voice_id", "INTEGER"),
     ("speech", "voice", "BLOB"),
+    ("speech", "voice_model", "TEXT"),  # which model made the voice-print: prints of different models can't be compared
     ("people", "is_main", "INTEGER DEFAULT 0"),
     ("people", "tier", "TEXT"),
     ("people", "hidden", "INTEGER DEFAULT 0"),

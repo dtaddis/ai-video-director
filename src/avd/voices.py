@@ -14,11 +14,14 @@ from typing import Callable, Iterable
 import numpy as np
 
 from . import people
+from .models import MODELS
 
 MIN_SECONDS = 0.7  # shorter than this, a voice-print is noise
-MATCH = 0.35  # similarity (after centring) for two stretches to count as one voice
-LONG_ENOUGH = 2.0  # seconds of speech needed for a print that can found a group
+MATCH = 0.25  # average similarity between two groups of stretches for them to be one voice
+JOIN = 0.35  # similarity to a voice's centre for a stretch left over to be counted as that voice
+MAX_FOUNDING = 6000  # grouping compares every stretch with every other: past this many, the longest found the groups
 MIN_GROUP = 4
+PRINT_MODEL = MODELS["voice"][2][:12]  # stored with each voice-print; one from another model is made again
 SUGGEST_VOTES, SUGGEST_SHARE = 3, 0.6
 _extractor = None
 
@@ -46,60 +49,83 @@ def voiceprint(samples: np.ndarray) -> np.ndarray:
 
 
 def embed(con: sqlite3.Connection, track: Callable[[Iterable, int, str], Iterable] = lambda items, n, d: items) -> int:
-    """Give every stretch of speech that lacks one a voice-print. Returns how many were made."""
+    """Give every stretch of speech that lacks one a voice-print, and replace those an older
+    model made. Returns how many were made."""
     from .speech import decode_audio
 
     files = con.execute(
         "SELECT DISTINCT m.id, m.path FROM speech s JOIN media m ON m.id = s.media_id "
-        "WHERE s.voice IS NULL AND s.t1 - s.t0 >= ? AND m.missing = 0 ORDER BY m.id", (MIN_SECONDS,)).fetchall()
+        "WHERE (s.voice IS NULL OR s.voice_model IS NOT ?) AND s.t1 - s.t0 >= ? AND m.missing = 0 ORDER BY m.id",
+        (PRINT_MODEL, MIN_SECONDS)).fetchall()
     made = 0
     for f in track(files, len(files), "Listening to voices"):
         try:
             audio = decode_audio(f["path"])
         except Exception:
             continue
-        for s in con.execute("SELECT id, t0, t1 FROM speech WHERE media_id = ? AND voice IS NULL AND t1 - t0 >= ?", (f["id"], MIN_SECONDS)).fetchall():
+        for s in con.execute("SELECT id, t0, t1 FROM speech WHERE media_id = ? AND (voice IS NULL OR voice_model IS NOT ?) AND t1 - t0 >= ?",
+                             (f["id"], PRINT_MODEL, MIN_SECONDS)).fetchall():
             part = audio[int(s["t0"] * 16000): int(s["t1"] * 16000)]
             if len(part) < MIN_SECONDS * 16000:
                 continue
-            con.execute("UPDATE speech SET voice = ? WHERE id = ?", (voiceprint(part).tobytes(), s["id"]))
+            con.execute("UPDATE speech SET voice = ?, voice_model = ? WHERE id = ?", (voiceprint(part).tobytes(), PRINT_MODEL, s["id"]))
             made += 1
         con.commit()
     return made
 
 
+def _unit(v: np.ndarray) -> np.ndarray:
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+
+
+def _group(emb: np.ndarray, length: np.ndarray, match: float) -> np.ndarray:
+    """A voice number per voice-print, -1 for those too unlike any voice heard often enough."""
+    labels = np.full(len(emb), -1)
+    founding = np.sort(np.argsort(-length, kind="stable")[:MAX_FOUNDING])
+    # Joining the most alike first, by the average over whole groups, keeps one person's shouting
+    # and mumbling together without letting a single lucky likeness run two people into one.
+    n = len(founding)
+    found = np.array(people.cluster_tracks(emb[founding], np.minimum(length[founding], 6.0), [set()] * n, [None] * n, match))
+    voices = [lab for lab in np.unique(found) if np.sum(found == lab) >= MIN_GROUP]
+    if not voices:
+        return labels
+    for lab in voices:
+        labels[founding[found == lab]] = lab
+    sims = emb @ _unit(np.array([emb[labels == lab].sum(axis=0) for lab in voices])).T
+    nearest = np.argmax(sims, axis=1)
+    join = (labels < 0) & (sims[np.arange(len(emb)), nearest] >= JOIN)
+    labels[join] = np.array(voices)[nearest[join]]
+    return labels
+
+
+def _told(con: sqlite3.Connection) -> list[dict]:
+    """What you said about voices before: their names, and which is the person filming. Each is
+    known again by how its lines sound now, as its stored centre may be from an older model."""
+    told = []
+    for v in con.execute("SELECT * FROM voices WHERE (name IS NOT NULL AND suggested = 0) OR camera = 1").fetchall():
+        prints = [np.frombuffer(r["voice"], dtype=np.float32) for r in
+                  con.execute("SELECT voice FROM speech WHERE voice_id = ? AND voice_model = ? AND voice IS NOT NULL", (v["id"], PRINT_MODEL))]
+        # Lines whose prints are still an older model's: their files are away, on a drive not plugged in.
+        away = [r["id"] for r in con.execute("SELECT id FROM speech WHERE voice_id = ? AND voice IS NOT NULL AND voice_model IS NOT ?",
+                                             (v["id"], PRINT_MODEL))]
+        centre = _unit(np.sum(prints, axis=0)) if prints else None
+        if centre is None and not away and v["centroid"]:  # all its lines have been transcribed afresh
+            centre = np.frombuffer(v["centroid"], dtype=np.float32)
+        told.append(dict(v, name=None if v["suggested"] else v["name"], centre=centre, away=away, now=None))
+    return told
+
+
 def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
     """Group voice-prints into voices, keep the names you gave, suggest names for the
     rest from who is on screen, and write each stretch of speech's speaker."""
-    rows = con.execute("SELECT id, media_id, t0, t1, voice FROM speech WHERE voice IS NOT NULL").fetchall()
-    # What you told it about voices before: their names, and which is the person filming.
-    named = [(r["name"] if not r["suggested"] else None, bool(r["camera"]), np.frombuffer(r["centroid"], dtype=np.float32))
-             for r in con.execute("SELECT name, suggested, camera, centroid FROM voices "
-                                  "WHERE ((name IS NOT NULL AND suggested = 0) OR camera = 1) AND centroid IS NOT NULL")]
+    rows = con.execute("SELECT id, media_id, t0, t1, voice FROM speech WHERE voice IS NOT NULL AND voice_model = ?", (PRINT_MODEL,)).fetchall()
+    told = _told(con)
+    named = [v for v in told if v["centre"] is not None]
     con.execute("DELETE FROM voices")
     con.execute("UPDATE speech SET voice_id = NULL, speaker = NULL")
-    if not rows:
-        con.commit()
-        return 0
-    emb = np.array([np.frombuffer(r["voice"], dtype=np.float32) for r in rows])
+    emb = np.array([np.frombuffer(r["voice"], dtype=np.float32) for r in rows]).reshape(len(rows), -1)
     length = np.array([r["t1"] - r["t0"] for r in rows])
-    # Raw voice-prints all share a large common part (the microphone, the room), which makes
-    # every voice look alike. Taking the library's average away leaves what tells voices apart.
-    emb = emb - emb.mean(axis=0)
-    emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9)
-    # Group on the longer stretches, which give reliable prints, then let short ones join a
-    # group only if they clearly belong.
-    steady = length >= LONG_ENOUGH if int(np.sum(length >= LONG_ENOUGH)) >= MIN_GROUP else np.ones(len(rows), dtype=bool)
-    seed_labels = people.cluster(emb[steady], np.minimum(length[steady], 6.0), match)
-    labels = np.full(len(rows), -1)
-    found = np.unique(seed_labels[seed_labels >= 0])
-    if len(found):
-        centres = np.array([emb[steady][seed_labels == lab].sum(axis=0) for lab in found])
-        centres /= np.maximum(np.linalg.norm(centres, axis=1, keepdims=True), 1e-9)
-        sims = emb @ centres.T
-        nearest = np.argmax(sims, axis=1)
-        close = sims[np.arange(len(rows)), nearest] >= match
-        labels[close] = found[nearest[close]]
+    labels = _group(emb, length, match) if rows else np.zeros(0, dtype=int)
 
     # Who is visible, by face, while each stretch of speech is heard.
     on_screen: dict[int, list[tuple[float, str]]] = {}
@@ -117,10 +143,11 @@ def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
         centroid /= max(1e-9, float(np.linalg.norm(centroid)))
         name, suggested, camera = None, 0, 0
         if named:
-            sims = [float(centroid @ c) for _, _, c in named]
+            sims = [float(centroid @ v["centre"]) for v in named]
             if max(sims) >= 0.6:
-                name, camera = named[int(np.argmax(sims))][:2]
-                camera = int(camera)
+                same = named[int(np.argmax(sims))]
+                name, camera = same["name"], int(same["camera"] or 0)
+                same["now"] = same["now"] or count
         # Never guess the camera person's name from who is on screen: they are the one not in it.
         if name is None and not camera:
             votes: dict[str, int] = {}
@@ -138,6 +165,16 @@ def rebuild(con: sqlite3.Connection, match: float = MATCH) -> int:
         con.execute("INSERT INTO voices (id, name, suggested, camera, n_segments, centroid, sample_speech) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (count, name, suggested, camera, len(idx), centroid.astype(np.float32).tobytes(), sample))
         con.executemany("UPDATE speech SET voice_id = ?, speaker = ? WHERE id = ?", [(count, name, rows[int(i)]["id"]) for i in idx])
+    # Lines that can't be listened to again yet keep what you said about them until they can.
+    for v in told:
+        if not v["away"]:
+            continue
+        if v["now"] is None:
+            count += 1
+            v["now"] = count
+            con.execute("INSERT INTO voices (id, name, suggested, camera, n_segments, sample_speech) VALUES (?, ?, 0, ?, ?, ?)",
+                        (count, v["name"], int(v["camera"] or 0), len(v["away"]), v["away"][0]))
+        con.executemany("UPDATE speech SET voice_id = ?, speaker = ? WHERE id = ?", [(v["now"], v["name"], i) for i in v["away"]])
     con.commit()
     return count
 
