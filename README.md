@@ -85,3 +85,7 @@ uv run pytest
 ```
 
 Tests build their own synthetic media; no real footage is needed.
+
+## Licence
+
+[MIT](LICENSE)
