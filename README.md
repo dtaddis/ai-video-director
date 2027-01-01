@@ -36,6 +36,9 @@ uv run avd app
    chose, what it left out and why. A story film from up to an hour of footage is cut shot by shot, to a tenth of a
    second, from a log of who says what and when; it then plays the cut back to itself and fixes what is wrong. A
    longer library is read in parts and built from whole spoken passages.
+   Sound recorded separately, on a pocket recorder or a clip-on microphone, is matched to the clips by ear: put the files
+   in a source folder, and each shot uses the recording where it is clearly better than the camera. Flat "Log" drone
+   footage is given normal colour.
 3. **Make these changes** fine-tunes a cut you mostly like. Say what you want in plain words ("Bring back the shot of
    Sam blowing out the candles", "At 2:30, show the view from the top of the hill") and only those shots change.
    It can add, move, trim, silence or take out shots, and a request that only adds never costs

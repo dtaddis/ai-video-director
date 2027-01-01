@@ -93,6 +93,7 @@ function applyState(st) {
   S.projects = st.projects;
   $('#projectName').textContent = S.project ? S.project.name : '';
   if (S.project) S.progress = { ...(S.progress || {}), running: S.project.running, summary: S.project.summary };
+  drawLook();
   updatePill();
   updateTabs();
 }
@@ -364,11 +365,19 @@ function rowEl(row) {
 }
 
 const thumbUrl = it => (it.th ? `/${it.th}` : `/api/quickthumb/${it.id}`);
+// Flat Log footage is shown with the same look the film gives it: one curve and a little more colour.
+const unlog = on => (on ? 'unlog' : '');
+function drawLook() {
+  const look = S.project && S.project.options && S.project.options.look;
+  if (!look || $('#unlog')) return;
+  const bend = ['R', 'G', 'B'].map(c => `<feFunc${c} type="table" tableValues="${look.curve.map(Number).join(' ')}"/>`).join('');
+  document.body.insertAdjacentHTML('beforeend', `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="unlog" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${bend}</feComponentTransfer><feColorMatrix type="saturate" values="${Number(look.saturation)}"/></filter></svg>`);
+}
 const tileClass = (it, idx) => `tile ${it.c || ''} ${idx === S.focus ? 'focus' : ''}`;
 
 function tileEl(it, idx) {
   return h('div', { class: tileClass(it, idx), dataset: { idx, id: it.id } },
-    h('img', { src: thumbUrl(it), alt: '', draggable: false }),
+    h('img', { src: thumbUrl(it), class: unlog(it.lg), alt: '', draggable: false }),
     it.c ? h('span', { class: 'state' }, STATE_LABEL[it.c]) : null,
     it.k === 'v' ? h('span', { class: 'dur' }, fmtDur(it.d)) : null,
     it.sp > 1 ? h('span', { class: 'mark', title: `${Math.round(it.sp)} seconds of speech` }, 'speech') : null,
@@ -557,7 +566,7 @@ async function renderLightbox() {
   LB.detail = d;
   const box = $('#lightbox');
   const media = explainFailure(d.kind === 'video'
-    ? h('video', { src: `/file/${d.id}`, controls: true, autoplay: true })
+    ? h('video', { src: `/file/${d.id}`, class: unlog(d.log), controls: true, autoplay: true })
     : h('img', { src: `/file/${d.id}`, alt: '' }));
   const facts = [`${d.width}×${d.height}`];
   if (d.kind === 'video') facts.push(fmtDur(d.duration));
@@ -603,6 +612,17 @@ async function renderLightbox() {
         onchange: async e => {
           try { await api('/api/filmed_by', { media_ids: [d.id], name: e.target.value }); toast('Saved. This clip will be watched again at the next scan.'); } catch (err) { toast(err.message); }
         } })) : null,
+    d.kind === 'video' ? h('label', { class: 'check small', title: 'For footage filmed flat and grey (Log), to be graded later. Drone clips like this are found by the scan; tick it for any other.' },
+      h('input', { type: 'checkbox', checked: d.log, onchange: async e => {
+        try {
+          const r = await api('/api/look', { id: d.id, look: e.target.checked ? 'log' : 'plain' });
+          it.lg = r.log;
+          const v = $('video', box);
+          if (v) v.classList.toggle('unlog', r.log);
+          const tile = S.spacer && S.spacer.querySelector(`.tile[data-id="${it.id}"] img`);
+          if (tile) tile.classList.toggle('unlog', r.log);
+        } catch (err) { toast(err.message); e.target.checked = !e.target.checked; }
+      } }), ' Correct flat (Log) colour') : null,
     d.speech.length ? h('div', {}, h('h3', {}, 'What was said'),
       h('div', { class: 'transcript', style: 'margin-top:6px' }, ...d.speech.map(s =>
         h('button', { onclick: () => { const v = $('video', box); if (v) { v.currentTime = s.t0; v.play(); } } },
@@ -1286,6 +1306,9 @@ function renderSetup() {
         field('Quality', pick('quality', opts.qualities, qualities)),
         field('Format', pick('codec', Object.keys(opts.codecs), opts.codecs))),
       sizeLine,
+      h('label', { class: 'check', title: 'Some drones record flat and grey (Log) for grading later. Any clip can be switched on or off in the Library.' },
+        h('input', { type: 'checkbox', checked: !!set.fix_log, onchange: e => save({ fix_log: e.target.checked }).then(loadLibrary) }),
+        ' Give flat (Log) drone footage normal colour and contrast'),
       h('p', { class: 'dim small', style: 'margin-bottom:0' }, 'Clips and photos of a different shape are shown whole on black, never cropped. ',
         'High dynamic range is not offered: phone footage is nearly always standard range, and converting it would add nothing.')),
     h('div', { class: 'card' }, h('h2', {}, 'Transitions'),
@@ -1310,6 +1333,9 @@ function renderSetup() {
       h('p', { class: 'dim small', style: 'margin-top:0' }, 'Tracks play in this order under the film. Drag audio files here, or add them below.'),
       pathList(S.project.music, p => act(() => api('/api/music', { remove: p }))),
       addRow('…or paste a path to a track', 'Add tracks…', 'audio', '/api/music'),
+      h('label', { class: 'check', title: 'Sound files in your source folders are matched to the clips by ear when you scan. Each shot keeps the camera\'s sound unless the recording is clearly better.' },
+        h('input', { type: 'checkbox', checked: !!set.better_sound, onchange: e => save({ better_sound: e.target.checked }) }),
+        ' Use separate sound recordings where they are clearer than the camera'),
       level('speech_db', 'Speech', -30, -10, 'Quiet speech is brought up to this level.'),
       level('music_db', 'Music', -40, -10, 'Where the music sits when nobody is talking.'),
       level('duck_db', 'Music under speech', -30, 0, 'How much further the music drops while someone speaks.'),
@@ -1761,7 +1787,7 @@ function drawFilm(page) {
     for (const item of list) {
       const placed = item.anchor === 'start' ? 'Opens the film' : item.anchor === 'end' ? 'Closes the film' : item.manual ? 'Locked' : null;
       grid.append(h('div', { class: `tile ${item.manual ? 'pin' : ''}`, title: `${item.name} · click to adjust, lock or remove`, onclick: () => openTrim(item) },
-        h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.media_id}`, alt: '', loading: 'lazy' }),
+        h('img', { src: item.thumb ? `/${item.thumb}` : `/api/quickthumb/${item.media_id}`, class: unlog(item.log), alt: '', loading: 'lazy' }),
         placed ? h('span', { class: 'state' }, placed) : null,
         item.heard === 'alone' ? h('span', { class: 'mark' }, 'own sound, no music')
           : item.role === 'broll' ? null : h('span', { class: 'mark' }, item.role === 'talk' ? 'speech' : 'photo'),
@@ -1958,7 +1984,7 @@ async function openTrim(item) {
     return;
   }
   const dur = d.duration;
-  const video = explainFailure(h('video', { src: `/file/${d.id}`, controls: true, preload: 'auto' }));
+  const video = explainFailure(h('video', { src: `/file/${d.id}`, class: unlog(d.log), controls: true, preload: 'auto' }));
   T.video = video;
   video.addEventListener('loadedmetadata', () => { video.currentTime = T.a; }, { once: true });
   const label = h('div', { class: 'dim small' });
@@ -2128,7 +2154,7 @@ async function tlApply(promise) {
 // underneath and dips while someone speaks. A quick look at the edit: the render sets the final
 // sound levels and adds the fades.
 const TLP = { t: 0, total: 0, items: [], starts: [], sig: '', i: -1, playing: false, cur: null, slot: 0, clock: 0, raf: 0,
-  root: null, vids: [], img: null, note: null, btn: null, time: null, music: null, tracks: null, track: 0 };
+  root: null, vids: [], recs: [], img: null, note: null, btn: null, time: null, music: null, tracks: null, track: 0 };
 
 function tlpMonitor() {
   if (TLP.root) return TLP.root;
@@ -2146,6 +2172,9 @@ function tlpMonitor() {
   // Cutaways: pictures shown over a shot while its own sound carries on.
   TLP.cover = h('video', { class: 'tlp-cover', preload: 'auto', playsInline: true, muted: true });
   TLP.cover.muted = true;
+  // Separate recordings heard in place of a shot's own sound: this shot's, and the next one's getting ready.
+  TLP.recs = [new Audio(), new Audio()];
+  for (const a of TLP.recs) { a.preload = 'auto'; a.addEventListener('error', () => { a.dataset.broken = '1'; }); }
   TLP.img = h('img', { alt: '', onerror: async () => {
     if (TLP.img.getAttribute('src') && !TLP.cur) TLP.note.textContent = await whyNoFile(TLP.img.src);
   } });
@@ -2196,11 +2225,50 @@ function soundSwitch(it, choose) {
       onclick: () => { if ((it.sound || null) !== v) choose(v); } }, label)));
 }
 
+const recUrl = it => (it && it.recording && it.recording.used && it.heard !== 'muted' ? `/api/shot-sound/${it.id}?at=${it.src_in}-${it.src_out}` : null);
+function tlpRecLoad(url) {
+  let a = TLP.recs.find(r => r.getAttribute('src') === url);
+  if (!a) {
+    a = TLP.recs.find(r => r.getAttribute('src') !== recUrl(TLP.items[TLP.i])) || TLP.recs[0];
+    delete a.dataset.broken;
+    a.src = url;
+  }
+  return a;
+}
+// Keep a shot's separate recording in step with its picture. Until it has loaded, and if it cannot be
+// used, the camera's own sound is heard.
+function tlpRec(off) {
+  const it = TLP.items[TLP.i], url = recUrl(it), level = it ? tlpLevels(it).clip : 0;
+  const a = url ? tlpRecLoad(url) : null;
+  for (const r of TLP.recs) if (r !== a && !r.paused) r.pause();
+  const ready = !!a && !a.dataset.broken && a.readyState >= 2;
+  if (TLP.cur) TLP.cur.volume = ready ? 0 : level;
+  if (!ready) return;
+  a.volume = level;
+  if (Math.abs(a.currentTime - off) > 0.08 && !a.seeking && off < a.duration) a.currentTime = off;
+  if (TLP.playing && a.paused && off < a.duration) a.play().catch(() => {});
+  if (!TLP.playing && !a.paused) a.pause();
+}
+
+// Whose sound a shot has, where a separate recording covers it. Auto takes whichever is clearer.
+function micSwitch(it, choose) {
+  const r = it.recording, now = r.used ? 'the recording' : 'the camera';
+  const than = Math.abs(r.gain) < 0.5 ? 'about as clear as the camera here' : `${Math.abs(r.gain).toFixed(0)} dB ${r.gain > 0 ? 'clearer' : 'less clear'} than the camera here`;
+  const opts = [[null, 'Auto', `The recording where it is clearly better, otherwise the camera${it.mic ? '' : ` (now: ${now})`}`],
+    ['camera', 'Camera', 'The sound recorded by the camera'], ['recorder', 'Recording', `${r.name}: ${than}`]];
+  return h('div', { class: 'tl-sound' }, h('span', { class: 'dim small' }, 'Recorded by '),
+    h('div', { class: 'soundseg', role: 'radiogroup', 'aria-label': 'Whose sound' }, ...opts.map(([v, label, about]) =>
+      h('button', { class: (it.mic || null) === v ? 'on' : '', role: 'radio', 'aria-checked': (it.mic || null) === v, title: about,
+        onclick: () => { if ((it.mic || null) !== v) choose(v); } }, label))),
+    h('span', { class: 'dim small' }, `Using ${now}. ${r.name} is ${than}.`));
+}
+
 // Make a player ready at a shot's moment without playing it.
 function tlpLoad(v, i, off) {
   const it = TLP.items[i];
   const src = `/file/${it.media_id}`;
   v.dataset.for = String(i);
+  v.classList.toggle('unlog', !!it.log);
   const seek = () => { if (v.dataset.for === String(i)) v.currentTime = it.src_in + off; };
   if (v.getAttribute('src') !== src) {
     delete v.dataset.broken;
@@ -2232,6 +2300,8 @@ function tlpShow(i, off) {
     TLP.img.src = `/file/${it.media_id}`;
   }
   if (prev && prev !== TLP.cur) prev.pause();
+  tlpRec(off);
+  if (recUrl(TLP.items[i + 1])) tlpRecLoad(recUrl(TLP.items[i + 1]));
   for (const el of [...TLP.vids, TLP.img]) el.classList.toggle('on', el === (TLP.cur || TLP.img));
   TLP.clock = performance.now() - off * 1000;  // photos, and clips that cannot be read, run on this clock
   const next = TLP.items[i + 1];
@@ -2298,6 +2368,7 @@ function tlpCover(off) {
     el.src = src;
     el.addEventListener('loadedmetadata', () => { el.currentTime = cv.src_in + (TLP.t - TLP.starts[TLP.i]) - cv.at; }, { once: true });
   } else if (el.readyState >= 1 && Math.abs(el.currentTime - want) > 0.4) el.currentTime = want;
+  el.classList.toggle('unlog', !!cv.log);
   el.classList.add('on');
   if (TLP.playing && el.paused) el.play().catch(() => {});
   if (!TLP.playing && !el.paused) el.pause();
@@ -2311,6 +2382,7 @@ function tlpTick() {
   const off = v && !v.dataset.broken ? v.currentTime - it.src_in : (performance.now() - TLP.clock) / 1000;
   TLP.t = TLP.starts[TLP.i] + Math.max(0, Math.min(off, tlpDur(it)));
   tlpCover(off);
+  tlpRec(off);
   if (off >= tlpDur(it) - 0.02 || (v && v.ended)) {
     if (TLP.i + 1 >= TLP.items.length) { tlpPause(); TLP.t = TLP.total; tlpPaint(); return; }
     tlpShow(TLP.i + 1, 0);
@@ -2338,6 +2410,7 @@ function tlpPause() {
   if (TLP.btn) TLP.btn.textContent = '▶ Play';
   for (const v of TLP.vids) v.pause();
   if (TLP.cover) TLP.cover.pause();
+  for (const a of TLP.recs) a.pause();
   if (TLP.music) TLP.music.pause();
 }
 
@@ -2386,7 +2459,7 @@ function drawTimeline(page) {
   for (const it of items) { starts.push(total); total += dur(it); }
   const size = (S.project.options && S.project.options.size) || [16, 9];
   TLP.screen.style.aspectRatio = `${size[0]} / ${size[1]}`;
-  const sig = items.map(it => `${it.id}:${it.src_in}:${it.src_out}:${(it.covers || []).length}`).join(',');
+  const sig = items.map(it => `${it.id}:${it.src_in}:${it.src_out}:${(it.covers || []).length}:${recUrl(it) ? 'r' : ''}:${it.log ? 'l' : ''}`).join(',');
   const changed = sig !== TLP.sig;
   Object.assign(TLP, { items, starts, total, sig });
   const pps = TL.pps;
@@ -2473,7 +2546,7 @@ function drawTimeline(page) {
     const ev = events[sel.event_id];
     const nudge = (label, din, dout) => h('button', { onclick: () => tlApply(api('/api/edit/item', { id: sel.id, src_in: Math.max(0, sel.src_in + din), src_out: sel.src_out + dout })) }, label);
     inspect.append(h('div', { class: 'tl-detail' },
-      h('img', { src: sel.thumb ? `/${sel.thumb}` : `/api/quickthumb/${sel.media_id}`, alt: '' }),
+      h('img', { src: sel.thumb ? `/${sel.thumb}` : `/api/quickthumb/${sel.media_id}`, class: unlog(sel.log), alt: '' }),
       h('div', {},
         h('div', { class: 'name' }, sel.name),
         h('div', { class: 'dim small' }, `${timeFmt.format(new Date(sel.when))}${ev ? ` · ${ev.title}` : ''} · ${sel.kind === 'video' ? HEARD[sel.heard] || 'video' : 'photo'}${sel.sound ? ' (your choice)' : ''}`),
@@ -2488,6 +2561,7 @@ function drawTimeline(page) {
           nudge('End ½s sooner', 0, -0.5), nudge('End ½s later', 0, 0.5)),
         sel.has_audio ? h('div', { class: 'tl-sound' }, h('span', { class: 'dim small' }, 'Its sound '),
           soundSwitch(sel, sound => tlApply(api('/api/edit/sound', { id: sel.id, sound })))) : null,
+        sel.recording && sel.heard !== 'muted' ? micSwitch(sel, mic => tlApply(api('/api/edit/mic', { id: sel.id, mic }))) : null,
         h('div', { class: 'btns', style: 'margin-top:6px' },
           h('button', { onclick: () => { tlpSeek(starts[i]); tlpPlay(); } }, '▶ Play from here'),
           h('button', { onclick: () => tlApply(api('/api/edit/lock', { id: sel.id, locked: !sel.manual })) }, sel.manual ? 'Unlock' : 'Lock'),
@@ -2499,7 +2573,7 @@ function drawTimeline(page) {
         (sel.covers || []).length ? h('div', { class: 'tl-covers' },
           h('div', { class: 'dim small', style: 'margin:10px 0 4px' }, 'Cutaways: pictures shown while the words carry on'),
           ...sel.covers.map((cv, k) => h('div', { class: 'tl-coverrow' },
-            h('img', { src: `/api/quickthumb/${cv.media_id}`, alt: '' }),
+            h('img', { src: `/api/quickthumb/${cv.media_id}`, class: unlog(cv.log), alt: '' }),
             h('span', { class: 'small' }, `${fmtClock(cv.at)} into the shot, for ${fmtSecs(cv.src_out - cv.src_in)}`),
             h('button', { class: 'small', onclick: () => { tlpSeek(starts[i] + cv.at); tlpPlay(); } }, '▶'),
             h('button', { class: 'small', onclick: () => tlApply(api('/api/edit/covers', { id: sel.id, index: k })) }, 'Remove'))),

@@ -2,6 +2,7 @@
 It serves the browser UI and an API over the project's library."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import mimetypes
@@ -9,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import archive, db, drives, edit, highlights, llm, pipeline, render
+from . import archive, audio, colour, db, drives, edit, highlights, llm, pipeline, recorder, render
 from . import script as script_mod
 from . import events as events_mod
 from . import ingest as ingest_mod
@@ -111,6 +113,16 @@ class ItemSound(BaseModel):
     sound: str | None = None  # None: follow the film's mix | 'muted' | 'mixed' (with the music) | 'alone' (no music)
 
 
+class ItemMic(BaseModel):
+    id: int
+    mic: str | None = None  # None: whichever is clearer | 'camera' | 'recorder' (a separate recording)
+
+
+class Look(BaseModel):
+    id: int  # a clip in the library
+    look: str | None = None  # None: what was found | 'log' (correct its flat colour) | 'plain' (leave it)
+
+
 class ItemLock(BaseModel):
     id: int
     locked: bool | None = None
@@ -195,6 +207,8 @@ class Settings(BaseModel):
     duck_db: float | None = None
     broll_gain_db: float | None = None  # a clip's own sound under music-led video, against speech
     speech_db: float | None = None
+    better_sound: bool | None = None  # separate recordings stand in for the camera's sound where they are clearer
+    fix_log: bool | None = None  # flat drone footage gets normal colour
     event_fades: bool | None = None
     crossfades: str | None = None
     telling: str | None = None  # 'highlights' (music-led) | 'story' (told through what is said)
@@ -324,7 +338,8 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     "defaults": {"start_text": render.card_text(p, "start") if not p.settings["start_text"] else "",
                                  "end_text": render.card_text(p, "end") if not p.settings["end_text"] else ""},
                     "options": {"resolutions": list(render.RESOLUTIONS), "aspects": list(render.ASPECTS), "qualities": list(render.QUALITIES),
-                                "codecs": render.available_codecs(), "size": list(render.output_size(p.settings))}}
+                                "codecs": render.available_codecs(), "size": list(render.output_size(p.settings)),
+                                "look": {"curve": colour.curve(), "saturation": colour.SATURATION}}}
             c.close()
         return {"project": info, "projects": projects()}
 
@@ -644,6 +659,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 "f": folders.setdefault(label, len(folders)), "d": r["duration"], "w": r["width"], "h": r["height"],
                 "c": r["choice"], "cal": r["calendar"], "th": frames[len(frames) // 2] if frames else None, "n": len(frames),
                 "sp": round(speech.get(r["id"], 0) or 0, 1), "pe": seen.get(r["id"], []), "o": r["origin"], "ds": r["date_source"],
+                "lg": int(colour.is_log(r, p.settings)),
             })
         c.close()
         return {"folders": list(folders), "items": items}
@@ -664,7 +680,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             "thumbs": [{"t": t["t"], "path": t["path"]} for t in c.execute("SELECT t, path FROM thumbs WHERE media_id = ? ORDER BY t", (media_id,))],
             "speech": [{"t0": s["t0"], "t1": s["t1"], "text": s["text"], "speaker": speakers.label(media_id, s["voice_id"], s["speaker"])}
                        for s in c.execute("SELECT t0, t1, text, speaker, voice_id FROM speech WHERE media_id = ? ORDER BY t0", (media_id,))],
-            "filmed_by": r["filmed_by"],
+            "filmed_by": r["filmed_by"], "log": colour.is_log(r, proj().settings), "look": r["look"],
             "described": [json.loads(d["data"]) for d in c.execute("SELECT data FROM described WHERE media_id = ? ORDER BY t0", (media_id,))],
             "people": [p["person_id"] for p in c.execute("SELECT DISTINCT person_id FROM faces WHERE media_id = ? AND person_id IS NOT NULL", (media_id,))],
             "sharpness": v["sharpness"] if v else None, "shake": v["shake"] if v else None, "motion": v["motion"] if v else None,
@@ -999,15 +1015,20 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         rows = edit.load(c)
         quiet = edit.quiet_ids(c, rows)
         heard = edit.hearing(c, rows, proj().settings, quiet)
+        better = recorder.choose(c, rows, proj().settings)
+        flat = {m["id"] for m in c.execute("SELECT id, kind, log, look FROM media WHERE log = 1 OR look = 'log'") if colour.is_log(m, proj().settings)}
         items = []
         for r in rows:
+            rec = better.get(r["id"])
             middle = (r["src_in"] + r["src_out"]) / 2 if r["kind"] == "video" else 0.0
             thumb = c.execute("SELECT path FROM thumbs WHERE media_id = ? ORDER BY ABS(t - ?) LIMIT 1", (r["media_id"], middle)).fetchone()
             items.append({
                 "id": r["id"], "media_id": r["media_id"], "role": r["role"], "kind": r["kind"], "src_in": r["src_in"], "src_out": r["src_out"],
                 "when": r["captured_at"], "manual": bool(r["manual"]), "anchor": r["anchor"], "thumb": thumb["path"] if thumb else None,
                 "event_id": r["event_id"],
-                "name": Path(r["path"]).name, "media_duration": r["media_duration"], "covers": edit.covers_of(r),
+                "name": Path(r["path"]).name, "media_duration": r["media_duration"],
+                "covers": [{**cv, "log": True} if cv["media_id"] in flat else cv for cv in edit.covers_of(r)], "log": r["media_id"] in flat,
+                "mic": r["mic"], "recording": {"name": Path(rec["path"]).name, "gain": round(rec["gain"], 1), "used": rec["used"]} if rec else None,
                 "quiet": r["id"] in quiet and not r["sound"], "moment": r["moment"] or "",
                 "sound": r["sound"], "heard": heard[r["id"]], "has_audio": bool(r["has_audio"]) and r["kind"] == "video",
             })
@@ -1202,6 +1223,69 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
         out = edit_payload(c)
         c.close()
         return out
+
+    @app.post("/api/edit/mic")
+    def item_mic(body: ItemMic):
+        """Choose whose sound a shot has: the camera's, or the separate recording's; or leave it to
+        whichever is clearer. A choice makes the shot yours, and rebuilding keeps it."""
+        if body.mic not in (None, *recorder.CHOICES):
+            raise HTTPException(400, "Choose the camera or the recorder.")
+        c = con()
+        rows = [r for r in edit.load(c) if r["id"] == body.id]
+        if not rows:
+            raise HTTPException(404, "That shot is no longer in the film.")
+        if body.mic == "recorder" and body.id not in recorder.choose(c, rows, proj().settings):
+            raise HTTPException(400, "No separate recording covers this shot.")
+        c.execute("UPDATE edit_items SET mic = ?, manual = MAX(manual, ?) WHERE id = ?", (body.mic, int(body.mic is not None), body.id))
+        c.commit()
+        out = edit_payload(c)
+        c.close()
+        return out
+
+    @app.get("/api/shot-sound/{item_id}")
+    def shot_sound(item_id: int):
+        """The separate recording of a shot, cut to it and in step with it, for the preview: found
+        just as it is for the film."""
+        c = con()
+        rows = [r for r in edit.load(c) if r["id"] == item_id]
+        use = recorder.choose(c, rows, proj().settings).get(item_id)
+        c.close()
+        if not use or not use["used"]:
+            raise HTTPException(404, "This shot uses the camera's sound.")
+        r = rows[0]
+        if why := drives.problem(use["path"]) or drives.problem(r["path"]):
+            raise HTTPException(404, why)
+        # Kept in the temporary folder until the app closes: a player can only jump about in a real file.
+        if "sounds" not in state:
+            state["sounds"] = tempfile.TemporaryDirectory(prefix="avd-sound-", ignore_cleanup_errors=True)
+        key = hashlib.sha1(f"{r['path']}|{r['src_in']}|{r['src_out']}|{use['path']}".encode()).hexdigest()[:16]
+        out = Path(state["sounds"].name) / f"{key}.wav"
+        if out.exists():
+            return FileResponse(out, media_type="audio/wav")
+        at = recorder.line_up(audio.read_audio(r["path"], r["src_in"], r["src_out"]), use["path"], use["at"])
+        if at is None:
+            raise HTTPException(404, "The recording does not line up with this shot, so the camera's sound is used.")
+        part = out.with_name(f"{key}-{time.time_ns()}.part")
+        audio.write_wav(part, audio.read_audio(use["path"], at, at + r["src_out"] - r["src_in"]))
+        try:
+            part.replace(out)
+        except OSError:  # asked for twice at once, and the other one is being played already
+            part.unlink(missing_ok=True)
+        return FileResponse(out, media_type="audio/wav")
+
+    @app.post("/api/look")
+    def set_look(body: Look):
+        """Whether a clip's flat colour is corrected, whatever the scan made of it."""
+        if body.look not in (None, *colour.LOOKS):
+            raise HTTPException(400, "Unknown look.")
+        c = con()
+        if media_row(c, body.id)["kind"] != "video":
+            raise HTTPException(400, "Only video can be corrected.")
+        c.execute("UPDATE media SET look = ? WHERE id = ?", (body.look, body.id))
+        c.commit()
+        on = colour.is_log(media_row(c, body.id), proj().settings)
+        c.close()
+        return {"log": on, "look": body.look}
 
     @app.post("/api/edit/lock")
     def lock_item(body: ItemLock):

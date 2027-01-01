@@ -48,6 +48,7 @@ class Candidate:
     covers: list = field(default_factory=list)
     moment: str = ""  # what happens, beat by beat, when the shot was cut around a moment
     sound: str | None = None  # your choice for its sound: None follows the film's mix, or 'muted' | 'mixed' | 'alone'
+    mic: str | None = None  # whose sound: None is whichever is clearer, or 'camera' | 'recorder' (see recorder)
 
     @property
     def seconds(self) -> float:
@@ -627,10 +628,10 @@ def order_key(c) -> tuple:
 def save(con: sqlite3.Connection, items: list[Candidate]) -> None:
     con.execute("DELETE FROM edit_items")
     con.executemany(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, sound) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, sound, mic) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(i, c.media_id, c.role, c.src_in, c.src_out, c.event_id, c.score, int(c.manual), c.anchor, c.order_at,
-          json.dumps(c.covers) if c.covers else None, c.moment or None, c.sound) for i, c in enumerate(items)],
+          json.dumps(c.covers) if c.covers else None, c.moment or None, c.sound, c.mic) for i, c in enumerate(items)],
     )
     con.commit()
 
@@ -735,7 +736,7 @@ def load(con: sqlite3.Connection) -> list[sqlite3.Row]:
     """The current edit, in order, joined with what is needed to show or render it."""
     return con.execute(
         """SELECT e.*, m.path, m.kind, m.captured_at, m.duration AS media_duration, m.width, m.height, m.fps,
-                  m.rotation, m.has_audio
+                  m.rotation, m.has_audio, m.log, m.look
            FROM edit_items e JOIN media m ON m.id = e.media_id ORDER BY e.pos"""
     ).fetchall()
 
@@ -745,7 +746,7 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
     kept = [
         Candidate(r["media_id"], r["role"], r["src_in"], r["src_out"], r["score"] or 3.0, r["captured_at"], r["event_id"],
                   locked=True, manual=True, anchor=r["anchor"], order_at=r["order_at"], covers=covers_of(r), moment=r["moment"] or "",
-                  sound=r["sound"])
+                  sound=r["sound"], mic=r["mic"])
         for r in load(con) if r["manual"]
     ]
     from . import director, script  # here, not at the top: they build on this module
@@ -876,10 +877,10 @@ def duplicate(con: sqlite3.Connection, item_id: int) -> int | None:
     if src is None:
         return None
     cur = con.execute(
-        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, sound) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)",
+        "INSERT INTO edit_items (pos, media_id, role, src_in, src_out, event_id, score, manual, anchor, order_at, covers, moment, sound, mic) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?, ?)",
         (src["pos"], src["media_id"], src["role"], src["src_in"], src["src_out"], src["event_id"], src["score"],
-         src["order_at"], src["covers"], src["moment"], src["sound"]))
+         src["order_at"], src["covers"], src["moment"], src["sound"], src["mic"]))
     copy = cur.lastrowid
     con.execute("UPDATE edit_items SET manual = 1 WHERE id = ?", (item_id,))
     # Where it goes among the shots that have no fixed place.

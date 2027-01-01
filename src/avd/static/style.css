@@ -256,6 +256,7 @@ button.big { font-size: 15px; padding: 8px 18px; }
 button:disabled { opacity: .4; cursor: default; }
 .tl-clip .tl-cover { position: absolute; top: 0; height: 46px; background-size: cover; background-position: center; border: 1px solid rgba(255, 255, 255, .85); border-top: 0; box-sizing: border-box; pointer-events: none; }
 .tlp-screen .tlp-cover { z-index: 1; }
+.unlog { filter: url(#unlog); }
 .tl-coverrow { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
 .tl-coverrow img { width: 64px; height: 36px; object-fit: cover; border-radius: 3px; }
 ol.script { padding-left: 22px; margin: 8px 0 0; }

@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
-from . import archive, db, keepawake, pipeline
+from . import archive, colour, db, keepawake, pipeline
 from .media import AUDIO_EXT
 from .project import Project, find_project, slugify
 from .runlock import RunLock
@@ -157,7 +157,7 @@ def analyze(
         con.execute("DELETE FROM failed")
         con.commit()
         con.close()
-    if stage != "all" and stage not in STAGES + ("describe", "sounds"):
+    if stage != "all" and stage not in STAGES + ("describe", "sounds", "recordings"):
         console.print(f"[red]Unknown stage '{stage}'. Choose from: {', '.join(STAGES)}, all[/red]")
         raise typer.Exit(1)
     _analyze(proj, STAGES if stage == "all" else (stage,), limit)
@@ -233,14 +233,27 @@ def _analyze(proj: Project, stages: Iterable[str], limit: Optional[int]) -> None
         elif stage == "sounds":
             r = pipeline.run_sounds(proj, con, _track, limit)
             console.print(f"Sounds: {r['processed']} files, {r['sounds']} sounds heard" + (f", [red]{r['failed']} failed[/red]" if r["failed"] else ""))
+        elif stage == "recordings":
+            colour.note_log(con)
+            r = pipeline.run_recordings(proj, con, _track, limit)
+            console.print(_heard_apart(r))
         elif stage == "events":
             console.print(f"Events: {pipeline.run_events(proj, con)}")
     con.close()
 
 
+def _heard_apart(r: dict) -> str:
+    """What came of matching the separate recordings, in words."""
+    if not r["recordings"]:
+        return "No separate sound recordings in the source folders"
+    return (f"{r['recordings']:,} separate sound recordings: {r['matched']:,} clips were recorded in them too, clearer overall in {r['clearer']:,}"
+            + (f"; {r['failed']} clips could not be read" if r["failed"] else ""))
+
+
 SCAN_STAGES = [("find", "Finding photos and videos"), ("pictures", "Measuring pictures, finding faces, transcribing speech"),
                ("people", "Recognising people"), ("events", "Grouping into events"), ("voices", "Telling voices apart"),
                ("watch", "Watching clips and photos"), ("sounds", "Listening for laughter and reactions"),
+               ("recordings", "Matching separate sound recordings"),
                ("look", "Looking closely at the best moments")]
 
 
@@ -279,10 +292,14 @@ def _scan(proj: Project) -> None:
         st.enter("find")
         _ingest(proj, st.tracker, st.note)
         con = db.connect(proj.db_path)
+        colour.note_log(con)
+        flat = con.execute(f"SELECT COUNT(*) FROM media WHERE log = 1 AND {db.ACTIVE}").fetchone()[0]
+        if flat:
+            st.note(f"{flat:,} drone clips were filmed in flat Log colour" + ("; the film gives them normal colour" if proj.settings.get("fix_log", True) else ""))
         # Now the files are known, each step's share of the bar follows how long it should take.
         est = pipeline.estimates(con)[lvl]
         weights = {"find": 20, "pictures": est["pictures"] + 30, "people": 20, "events": 2, "voices": 30,
-                   "watch": est["watch"] + 10, "sounds": 30, "look": est["look"] + 10}
+                   "watch": est["watch"] + 10, "sounds": 30, "recordings": 60, "look": est["look"] + 10}
         total = sum(weights.values())
         st.stages = [(k, label, weights[k] / total) for k, label, _ in st.stages]
         note = st.note
@@ -332,6 +349,14 @@ def _scan(proj: Project) -> None:
                  + (f"; {r['failed']} could not be read" if r["failed"] else ""))
         except Exception as exc:  # the sound model could not be fetched or run: carry on without it
             note(f"Could not listen for reactions ({type(exc).__name__}: {exc}); carrying on without")
+
+        st.enter("recordings")
+        try:
+            r = pipeline.run_recordings(proj, con, st.tracker)
+            if r["recordings"]:
+                note(_heard_apart(r))
+        except Exception as exc:  # noqa: BLE001  (the camera's own sound is always there)
+            note(f"Could not match the separate recordings ({type(exc).__name__}: {exc}); the cameras' own sound is used")
 
         st.enter("look")
         per, most = moments.caps(proj.settings)

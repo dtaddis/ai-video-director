@@ -12,7 +12,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, db, drives, edit
+from . import audio, colour, db, drives, edit, recorder
 from .project import Project
 
 Progress = Callable[[float, str], None]
@@ -44,6 +44,10 @@ class Shot:
     # (where in this shot it starts, and for how long, in frames).
     covers: list = field(default_factory=list)
     heard: str = "muted"  # how its sound is heard: 'talk' | 'mixed' | 'alone' | 'muted' (see edit.hearing)
+    log: bool = False  # flat Log colour, to be put right (see colour)
+    recording: str | None = None  # a separate recording heard instead of the clip's own sound (see recorder)
+    rec_in: float = 0.0  # where this shot starts in it
+    settled: bool = False  # its timing has been checked against the clip
 
 
 # ---------------------------------------------------------------- output choices
@@ -121,6 +125,7 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
         shots.append(Shot("card", "card", str(card_image(con, proj, out_dir, "start", size)), 0.0, n, at))
         at += n
     heard = edit.hearing(con, rows, proj.settings)
+    better = recorder.choose(con, rows, proj.settings)
     cover_media = {}
     wanted = {cv["media_id"] for r in rows for cv in edit.covers_of(r)}
     if wanted:
@@ -136,10 +141,14 @@ def timeline(con: sqlite3.Connection, proj: Project, out_dir: Path, size: tuple[
             if m is None or length < fps // 2:
                 continue
             covers.append({"path": m["path"], "kind": m["kind"], "media_id": m["id"], "width": m["width"], "height": m["height"],
-                           "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length})
+                           "fps": m["fps"], "media_duration": m["duration"], "src_in": cv["src_in"], "at": start, "frames": length,
+                           "log": colour.is_log(m, proj.settings)})
         shots.append(Shot(r["kind"], r["role"], r["path"], r["src_in"], n, at, bool(r["has_audio"]) and r["kind"] == "video",
                           r["fps"], r["media_id"], r["width"], r["height"], r["media_duration"], event_id=r["event_id"], when=r["captured_at"],
-                          covers=covers, heard=heard[r["id"]]))
+                          covers=covers, heard=heard[r["id"]], log=colour.is_log(r, proj.settings)))
+        use = better.get(r["id"])
+        if use and use["used"] and shots[-1].heard != "muted":
+            shots[-1].recording, shots[-1].rec_in = use["path"], use["at"]
         at += n
     if rows and proj.settings.get("end_card"):
         n = round(float(proj.settings["end_card_seconds"]) * fps)
@@ -321,6 +330,7 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
     steady level mixed with the music (mixed_share, at broll_gain_db); the rest plays muted."""
     fps = int(proj.settings["frame_rate"])
     st = proj.settings
+    recorder.settle(shots, fps, print)
     n = int(round(total_frames / fps * audio.SR))
     clips = np.zeros((n, 2), dtype=np.float32)
     talk: list[tuple[float, float]] = []
@@ -332,7 +342,8 @@ def mix(shots: list[Shot], total_frames: int, proj: Project, progress: Progress 
         elif s.heard == "talk":
             talk.append((t0, t1))
         if s.has_audio and s.heard != "muted":
-            seg = audio.read_audio(s.path, s.src_in, s.src_in + s.frames / fps)
+            path, start = (s.recording, s.rec_in) if s.recording else (s.path, s.src_in)
+            seg = audio.read_audio(path, start, start + s.frames / fps)
             if s.heard == "alone" and s.role != "talk":  # a recital, a song: one steady gain keeps its loud and soft parts
                 gain = audio.gain_to_reach(seg, float(st["speech_db"]), max_boost_db=12.0, max_cut_db=40.0)
             elif s.role == "talk":  # level all the way through: no word too quiet, no shriek too loud
@@ -421,10 +432,13 @@ def _on_canvas(img: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return canvas
 
 
-def video_frames(path: str, src_in: float, count: int, fps: int, size: tuple[int, int]):
+def video_frames(path: str, src_in: float, count: int, fps: int, size: tuple[int, int], log: bool = False):
     """Yield `count` upright frames at the timeline rate starting at `src_in`, shown whole
-    on black. Sources at other frame rates are resampled by nearest earlier frame."""
+    on black. Sources at other frame rates are resampled by nearest earlier frame. `log`
+    footage is given normal colour."""
     import av
+
+    grade = colour.Grader() if log else None
 
     with av.open(path) as c:
         v = c.streams.video[0]
@@ -439,7 +453,8 @@ def video_frames(path: str, src_in: float, count: int, fps: int, size: tuple[int
             quarter = int(round((getattr(frame, "rotation", 0) or 0) / 90)) % 4
             w, h = (frame.height, frame.width) if quarter % 2 else (frame.width, frame.height)
             tw, th = _fit(w, h, size)
-            arr = frame.reformat(width=th if quarter % 2 else tw, height=tw if quarter % 2 else th, format="bgr24").to_ndarray()
+            w, h = (th, tw) if quarter % 2 else (tw, th)
+            arr = grade(frame, w, h) if grade else frame.reformat(width=w, height=h, format="bgr24").to_ndarray()
             if quarter:
                 arr = np.ascontiguousarray(np.rot90(arr, quarter))
             return _on_canvas(arr, size)
@@ -497,7 +512,7 @@ def shot_frames(s: Shot, fps: int, size: tuple[int, int], zoom_in: bool = True):
     if s.kind != "video":
         return photo_frames(s.path, s.frames, size, zoom_in=zoom_in, fade=fps if s.kind == "card" else 0)
     if not s.covers:
-        return video_frames(s.path, s.src_in, s.frames, fps, size)
+        return video_frames(s.path, s.src_in, s.frames, fps, size, s.log)
 
     def frames():
         k = 0
@@ -506,14 +521,14 @@ def shot_frames(s: Shot, fps: int, size: tuple[int, int], zoom_in: bool = True):
             if length <= 0:
                 continue
             if start > k:
-                yield from video_frames(s.path, s.src_in + k / fps, start - k, fps, size)
+                yield from video_frames(s.path, s.src_in + k / fps, start - k, fps, size, s.log)
             if cv["kind"] == "video":
-                yield from video_frames(cv["path"], cv["src_in"], length, fps, size)
+                yield from video_frames(cv["path"], cv["src_in"], length, fps, size, cv.get("log", False))
             else:
                 yield from photo_frames(cv["path"], length, size, zoom_in=zoom_in)
             k = start + length
         if k < s.frames:
-            yield from video_frames(s.path, s.src_in + k / fps, s.frames - k, fps, size)
+            yield from video_frames(s.path, s.src_in + k / fps, s.frames - k, fps, size, s.log)
 
     return frames()
 

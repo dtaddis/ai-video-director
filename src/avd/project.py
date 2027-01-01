@@ -45,6 +45,8 @@ DEFAULT_SETTINGS = {
     "music_db": -24.0,  # the music sits here, comfortably under speech
     "duck_db": -14.0,  # and dips this much further while someone is speaking
     "broll_gain_db": -6.0,  # how loud video mixed with music is, against speech: about as loud as the music
+    "better_sound": True,  # use a separate recording found in the source folders where it is clearly better than the camera's own sound
+    "fix_log": True,  # give flat "Log" drone footage normal colour and contrast
     # Transitions
     "event_fades": True,  # fade down and up around events that get a sequence
     "telling": "highlights",  # highlights: music-led, the best moments | story: told through what people say

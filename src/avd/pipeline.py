@@ -261,6 +261,13 @@ def run_sounds(proj: Project, con: sqlite3.Connection, track: Track = _plain, li
     return {"processed": len(todo) - failed, "failed": failed, "sounds": found}
 
 
+def run_recordings(proj: Project, con: sqlite3.Connection, track: Track = _plain, limit: int | None = None) -> dict:
+    """Find which clips were also recorded separately, and how clearly each was heard."""
+    from . import recorder
+
+    return recorder.run(con, proj.sources, proj.music, track, max(int(proj.settings["workers"]), min(8, (os.cpu_count() or 4) // 2)), limit)
+
+
 def quick_picks(con: sqlite3.Connection, root, per_event: int = 1, most: int = 300) -> set[int]:
     """For a quick scan, the clips and photos worth having the vision model watch: the most
     promising of each event (by sharpness, steadiness, who is in them, what is said and heard),

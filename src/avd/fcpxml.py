@@ -2,6 +2,9 @@
 timeline: every shot is a reference to your original file with its in and out points,
 so everything stays editable.
 
+Where a separate recording is clearer than the camera, it is laid beneath its shot, in step, with
+the camera's own sound turned right down above it. Flat "Log" footage is left flat, to grade there.
+
 The music goes in as one finished track with the dips under speech already made.
 That is the one thing baked in: if you move speech around in Resolve, the dips stay
 where they were. The untouched tracks are still your own files to swap back in."""
@@ -12,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import audio
+from . import audio, recorder
 from .project import Project, slugify
 from .render import Shot, mix, output_size, timeline
 
@@ -48,6 +51,8 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
     shots, total = timeline(con, proj, out_dir, (width, height), transitions=False)
     if not shots:
         raise ValueError("There is no edit yet. Build one first.")
+    recorder.settle(shots, fps, print)
+    formats_of = {r["path"]: r for r in con.execute("SELECT path, duration, rate, channels FROM recordings")}
     frame = Fraction(1, fps)
     slug = slugify(proj.name)
 
@@ -95,6 +100,7 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
             assets[s.path] = (aid, fid, source_frame)
         return assets[s.path]
 
+    recorded: dict[str, str] = {}  # separate recordings -> asset id
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", name=proj.name)
     project = ET.SubElement(event, "project", name=proj.name)
@@ -111,12 +117,24 @@ def export(con: sqlite3.Connection, proj: Project, out_dir: Path) -> dict:
             start = ft(start_frames, source_frame)
             clip = ET.SubElement(spine, "asset-clip", ref=aid, offset=offset, name=Path(s.path).name, start=start,
                                  duration=duration, format=fid, tcFormat="NDF")
-            if s.has_audio and s.heard in ("mixed", "muted"):  # speech and shots heard alone stay at full level
-                ET.SubElement(clip, "adjust-volume", amount=broll_db if s.heard == "mixed" else "-96dB")
+            if s.has_audio and (s.recording or s.heard in ("mixed", "muted")):  # speech and shots heard alone stay at full level
+                ET.SubElement(clip, "adjust-volume", amount=broll_db if s.heard == "mixed" and not s.recording else "-96dB")
             clip_start = start
         else:
             clip = ET.SubElement(spine, "video", ref=aid, offset=offset, name=Path(s.path).name, start="0s", duration=duration)
             clip_start = "0s"
+        if s.recording:  # its clearer sound, on a lane of its own beneath
+            if s.recording not in recorded:
+                about = formats_of[s.recording]
+                recorded[s.recording] = f"s{len(recorded) + 1}"
+                asset = ET.SubElement(resources, "asset", id=recorded[s.recording], name=Path(s.recording).name, start="0s",
+                                      duration=ft(int(about["duration"] * audio.SR), Fraction(1, audio.SR)), hasAudio="1", audioSources="1",
+                                      audioChannels=str(about["channels"] or 2), audioRate=str(about["rate"] or audio.SR))
+                ET.SubElement(asset, "media-rep", kind="original-media", src=Path(s.recording).resolve().as_uri())
+            sound = ET.SubElement(clip, "asset-clip", ref=recorded[s.recording], lane="-2", offset=clip_start, name=Path(s.recording).name,
+                                  start=ft(max(0, round(s.rec_in * audio.SR)), Fraction(1, audio.SR)), duration=duration, audioRole="dialogue")
+            if s.heard == "mixed":
+                ET.SubElement(sound, "adjust-volume", amount=broll_db)
         # Cutaways sit above the shot (lane 1), pictures only, while its sound carries on beneath.
         for cv in s.covers:
             c = Shot(cv["kind"], "broll", cv["path"], cv["src_in"], cv["frames"], 0, False, cv["fps"], cv["media_id"],

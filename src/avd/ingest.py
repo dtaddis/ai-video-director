@@ -12,7 +12,7 @@ from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
-from . import db, drives
+from . import colour, db, drives
 from .dates import parse_container, parse_exif, parse_filename, resolve_date
 from .media import PHOTO_EXT, VIDEO_EXT, fingerprint, oriented_bgr
 
@@ -72,6 +72,7 @@ def probe_video(path: Path) -> dict:
             "has_audio": int(bool(c.streams.audio)),
             "rotation": 0,
             "fingerprint": None,
+            "log": 0,
         }
         # One frame a third of the way in gives the rotation and a fingerprint for
         # spotting re-encoded copies (WhatsApp forwards of your own clips).
@@ -92,6 +93,8 @@ def probe_video(path: Path) -> dict:
         info["embedded"], info["embedded_source"] = embedded, "container"
         if m := _ISO6709.match(md.get("com.apple.quicktime.location.iso6709") or md.get("location") or ""):
             info["lat"], info["lon"] = float(m[1]), float(m[2])
+        if colour.might_be_log(path.name, v.codec_context):
+            info["log"] = int(colour.examine(path))
         make = md.get("com.apple.quicktime.make") or md.get("com.android.manufacturer")
         model = md.get("com.apple.quicktime.model") or md.get("com.android.model")
         info["camera"] = " ".join(x for x in (make, model) if x) or None
@@ -157,7 +160,7 @@ def _register_heif() -> None:
 
 COLUMNS = (
     "path", "kind", "size", "mtime", "quick_hash", "fingerprint", "captured_at", "date_source", "origin", "camera",
-    "width", "height", "rotation", "duration", "fps", "has_audio", "lat", "lon", "error",
+    "width", "height", "rotation", "duration", "fps", "has_audio", "lat", "lon", "error", "log",
 )
 
 

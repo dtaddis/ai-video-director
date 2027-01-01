@@ -9,18 +9,22 @@ import numpy as np
 SR = 48000
 
 
-def read_audio(path: str, t0: float = 0.0, t1: float | None = None) -> np.ndarray:
-    """Stereo float32 audio at 48 kHz, shape (n, 2), for the given stretch of a file.
-    Returns exactly round((t1 - t0) * SR) samples, padded with silence if the file is short."""
+def read_audio(path: str, t0: float = 0.0, t1: float | None = None, rate: int = SR) -> np.ndarray:
+    """Stereo float32 audio, shape (n, 2), at 48 kHz unless told otherwise, for the given stretch of a file.
+    Returns exactly round((t1 - t0) * rate) samples, padded with silence if the file is short."""
     import av
 
     chunks: list[np.ndarray] = []
     first = None
     with av.open(path) as c:
         if not c.streams.audio:
-            return np.zeros((0 if t1 is None else int(round((t1 - t0) * SR)), 2), dtype=np.float32)
+            return np.zeros((0 if t1 is None else int(round((t1 - t0) * rate)), 2), dtype=np.float32)
         stream = c.streams.audio[0]
-        resampler = av.AudioResampler(format="s16", layout="stereo", rate=SR)
+        # Skip the picture: otherwise every video packet on the way is read off the drive too.
+        for s in c.streams:
+            if s.type != "audio":
+                s.discard = av.stream.Discard.all
+        resampler = av.AudioResampler(format="s16", layout="stereo", rate=rate)
         if t0 > 0.5:
             c.seek(int(max(0.0, t0 - 0.5) * 1e6))
         for packet in c.demux(stream):
@@ -41,13 +45,13 @@ def read_audio(path: str, t0: float = 0.0, t1: float | None = None) -> np.ndarra
             if stop:
                 break
     if not chunks:
-        return np.zeros((0 if t1 is None else int(round((t1 - t0) * SR)), 2), dtype=np.float32)
+        return np.zeros((0 if t1 is None else int(round((t1 - t0) * rate)), 2), dtype=np.float32)
     audio = np.concatenate(chunks).astype(np.float32) / 32768.0
-    skip = int(round((t0 - (first or 0.0)) * SR))
+    skip = int(round((t0 - (first or 0.0)) * rate))
     audio = audio[skip:] if skip > 0 else np.concatenate([np.zeros((-skip, 2), np.float32), audio])
     if t1 is None:
         return audio
-    n = int(round((t1 - t0) * SR))
+    n = int(round((t1 - t0) * rate))
     if len(audio) < n:
         audio = np.concatenate([audio, np.zeros((n - len(audio), 2), np.float32)])
     return audio[:n]

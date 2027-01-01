@@ -190,6 +190,23 @@ CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
 CREATE INDEX IF NOT EXISTS idx_speech_media ON speech(media_id);
 CREATE INDEX IF NOT EXISTS idx_media_event ON media(event_id);
 CREATE INDEX IF NOT EXISTS idx_sounds_media ON sounds(media_id);
+
+CREATE TABLE IF NOT EXISTS recordings (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,       -- sound recorded separately from the video (see recorder)
+    size INTEGER, mtime REAL,
+    duration REAL,                   -- NULL when it is a song, or cannot be read
+    rate INTEGER, channels INTEGER
+);
+CREATE TABLE IF NOT EXISTS recorded (
+    media_id INTEGER NOT NULL,       -- a clip whose sound is also in a separate recording
+    path TEXT NOT NULL,
+    start REAL NOT NULL,             -- where the clip starts in the recording, in seconds; negative when the clip began first
+    sure REAL,                       -- how sharply the two lock together
+    t0 REAL NOT NULL,                -- where in the clip the stretch both heard starts
+    levels BLOB NOT NULL,            -- uint8 (n, 8), ten a second: three speech bands and clipping, the camera's then the recording's
+    PRIMARY KEY (media_id, path)
+);
 """
 
 # Media that analysis should consider: present, readable, and not a duplicate.
@@ -214,6 +231,9 @@ MIGRATIONS = [
     ("edit_items", "covers", "TEXT"),  # JSON: pictures cut to while this shot's sound carries on
     ("edit_items", "moment", "TEXT"),
     ("edit_items", "sound", "TEXT"),  # NULL (the film's mix) | muted | mixed | alone
+    ("edit_items", "mic", "TEXT"),  # NULL (whichever is clearer) | camera | recorder: whose sound is heard (see recorder)
+    ("media", "log", "INTEGER"),  # 1: flat Log colour, 0: ordinary, NULL: not looked at yet (see colour)
+    ("media", "look", "TEXT"),  # your choice for its colour: NULL (what was found) | log | plain
     ("visual", "detail", "TEXT"),
     ("voices", "camera", "INTEGER DEFAULT 0"),  # 1: the person filming; heard, never seen
     ("media", "filmed_by", "TEXT"),  # who held the camera, when it was not the usual person  # 'quick' when only sampled at keyframes; a deep scan looks again  # what happens in the shot, beat by beat, when it was cut around a moment
@@ -242,7 +262,7 @@ def connect(path: Path, init: bool = True) -> sqlite3.Connection:
 
 def reset_media(con: sqlite3.Connection, media_id: int) -> None:
     """Forget all analysis for a file (used when the file changed on disk)."""
-    for table in ("done", "failed", "visual", "thumbs", "faces", "speech", "described", "sounds", "looks"):
+    for table in ("done", "failed", "visual", "thumbs", "faces", "speech", "described", "sounds", "looks", "recorded"):
         con.execute(f"DELETE FROM {table} WHERE media_id = ?", (media_id,))
 
 
