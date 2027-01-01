@@ -1,6 +1,7 @@
 """Command-line interface."""
 from __future__ import annotations
 
+import logging
 import socket
 import sys
 import webbrowser
@@ -709,6 +710,13 @@ def open_file(
     console.print(f"Opened [bold]{proj.name}[/bold] in {proj.root}")
 
 
+def _not_a_dropped_connection(record: logging.LogRecord) -> bool:
+    """On Windows, Python prints a page of error each time the browser drops a connection, as it
+    does whenever you move on from a video before it has loaded. Nothing is wrong, so it is left out."""
+    return not (record.exc_info and isinstance(record.exc_info[1], (ConnectionResetError, ConnectionAbortedError))
+                and "_call_connection_lost" in record.getMessage())
+
+
 @app.command(name="app")
 def run_app(
     project: ProjectOpt = None,
@@ -735,6 +743,7 @@ def run_app(
     if show:
         webbrowser.open(url)
     web = create_app(Path.cwd(), proj)
+    logging.getLogger("asyncio").addFilter(_not_a_dropped_connection)
     server = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=port, log_level="warning"))
     web.state.shutdown = lambda: setattr(server, "should_exit", True)  # the Quit button
     server.run()

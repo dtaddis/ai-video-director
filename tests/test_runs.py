@@ -108,3 +108,16 @@ def test_output_to_a_log_file_takes_any_character(tmp_path):
                               stdout=out, stderr=subprocess.STDOUT, env=env, timeout=120)
     assert done.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
     assert "qwen-α 🎬" in log.read_text(encoding="utf-8")
+
+
+def test_a_dropped_connection_is_not_printed_as_an_error():
+    """The browser lets go of a video whenever you move on; on Windows, Python calls that an error."""
+    import logging
+
+    def record(message, exc):
+        return logging.LogRecord("asyncio", logging.ERROR, "", 0, message, (), (type(exc), exc, None))
+
+    dropped = "Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)"
+    assert not cli._not_a_dropped_connection(record(dropped, ConnectionResetError(10054, "closed")))
+    assert cli._not_a_dropped_connection(record(dropped, ValueError("a real fault")))
+    assert cli._not_a_dropped_connection(record("Task exception was never retrieved", ConnectionResetError(10054, "Ollama went away")))
