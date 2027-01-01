@@ -39,7 +39,7 @@ HOLD = 1.5  # and runs this long after the last reaction
 SHORTEST, LONGEST = 2.5, 12.0  # seconds a moment shot may last
 GAP = 3.0  # beats further apart than this are separate moments
 
-LOOK_SYSTEM = """You are an assistant film editor logging a family's home video moment by moment, so the editor can cut on the exact instant something happens. The frames are from one continuous shot, in time order, each stamped with its time in seconds from the start of the recording. They are laid out four to a picture, read left to right then top to bottom.
+LOOK_SYSTEM = """You are an assistant film editor logging someone's own footage moment by moment, so the editor can cut on the exact instant something happens. The frames are from one continuous shot, in time order, each stamped with its time in seconds from the start of the recording. They are laid out four to a picture, read left to right then top to bottom.
 
 List the beats: each moment where something new happens or changes. Usually two to six in a stretch; never a beat for a frame where nothing has changed since the last one. For each beat give:
 - t: the stamp of the first frame where it can be seen, in seconds (for example 7.6).
@@ -202,7 +202,7 @@ def job(con: sqlite3.Connection, media: sqlite3.Row, a: float, b: float, about: 
     heard = sounds.heard(sounds.for_media(con, media["id"]), a, b, sudden_too=True)
     said = con.execute("SELECT t0, t1, text FROM speech WHERE media_id = ? AND t1 > ? AND t0 < ? ORDER BY t0", (media["id"], a, b)).fetchall()
     lines = "\n".join(f"  {s['t0']:.1f}s to {s['t1']:.1f}s: \"{s['text'].strip()}\"" for s in said)[:800]
-    text = (f"A family's own video, {media['duration'] or 0:.0f} seconds long. This is the stretch from {a:.1f}s to {b:.1f}s.\n"
+    text = (f"Their own video, {media['duration'] or 0:.0f} seconds long. This is the stretch from {a:.1f}s to {b:.1f}s.\n"
             + (f"The whole clip was described earlier as: {about}\n" if about else "")
             + ("Sounds heard: " + ", ".join(heard) + ".\n" if heard else "")
             + (f"Words said:\n{lines}\n" if lines else "")

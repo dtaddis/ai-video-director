@@ -1,4 +1,4 @@
-"""The script: for a film told through what people say (a tour, a documentary, a vlog).
+"""The script: for a film told through what people say (a tour, a documentary, a vlog, a short film).
 
 A planning model reads every line that was said, with its exact time, alongside what each
 clip shows. It works in two passes so that a model with a modest context window can do it.
@@ -11,7 +11,10 @@ clip shows. It works in two passes so that a model with a modest context window 
    passages, in what order, so that each leads into the next and the whole tells a story.
 
 Passages are cut on word boundaries from the transcript's timings, so nobody is cut off
-mid-word; the edit then covers parts of long passages with the pictures the model chose."""
+mid-word; the edit then covers parts of long passages with the pictures the model chose.
+
+When there is little enough footage for the model to take in at once, none of this is needed:
+it writes the cut itself, piece by piece (see cutting)."""
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +27,7 @@ from typing import Callable
 
 from . import llm, understand
 
-RULES_VERSION = "3"  # bump when the instructions below change, so stored answers are not reused
+RULES_VERSION = "4"  # bump when the instructions below change, so stored answers are not reused
 PART_CHARS = 14000  # how much transcript and description the model reads at once
 CLOUD_PART_CHARS = 320000  # Claude or OpenAI read the whole of a long trip at once (about 80,000 tokens)
 PAD_IN, PAD_OUT = 0.3, 0.5  # breathing room around a passage, seconds
@@ -43,7 +46,7 @@ FILM_SCHEMA = llm.obj(
     reasons={"type": "array", "items": llm.obj(id={"type": "string"}, why={"type": "string"})},
     chapters={"type": "array", "items": llm.obj(at={"type": "string"}, title={"type": "string"})},
 )
-FILM_VERSION = "3"  # bump when the film instructions change; the parts already read are kept
+FILM_VERSION = "4"  # bump when the film instructions change; the parts already read are kept
 
 PART_SYSTEM = """You are the script editor of a film that is told mainly through what people say on camera.
 {brief}
@@ -52,6 +55,7 @@ Below is part {part} of {parts} of the footage, in the order it was filmed. Each
 Choose the passages worth putting in the film. A passage is a run of consecutive lines from ONE clip, given by its first line (start) and last line (end). It must make sense on its own: it begins where a thought, story or explanation begins and ends where it ends. Never stop in the middle of an explanation and never begin halfway through one. Most passages are 10 to 60 seconds; an explanation that holds together can run to two minutes.
 Choose: explanations and stories (what happened here, the history, striking facts and figures), first reactions on arriving somewhere, funny or moving moments, the person making the film speaking to the camera, and whatever the film's description above asks for.
 Leave out: arrangements and logistics, small talk, anything that repeats what was already explained, lines that make no sense (transcription errors), and talk that only makes sense with pictures nobody filmed.
+When the description above says the film tells a made-up story, these are takes of its scenes: choose the lines spoken in character that tell the story, the best take of each, and leave out "Action!", "Cut!", directions to the actors and talk about the filming, unless the description asks for bloopers.
 
 For each passage give:
 - start and end: line ids from the same clip.
@@ -61,22 +65,22 @@ For each passage give:
 - show: up to 3 clip ids from this part whose pictures show what is being talked about (the building, the place, the object), to cut to while the words continue. Use clips without speech where possible; never the passage's own clip; leave it empty if nothing fits.
 Also give scene: one sentence on where this part of the footage takes place and what happens."""
 
-FILM_SYSTEM = """You are writing the script of a film about {minutes:.0f} minutes long.
+FILM_SYSTEM = """You are writing the script of a film about {length} long.
 {brief}
-The film is told through passages: things people said on camera, each played whole. Between them, short sequences of pictures over music move the story from place to place. There is room for about {speech:.0f} minutes of passages, so choose passages adding up to roughly that.
+The film is told through passages: things people said on camera, each played whole. Between them, short sequences of pictures over music move the story from place to place. There is room for about {speech} of passages, so choose passages adding up to roughly that.
 
-Below are the scenes of the day in the order they were filmed, then every candidate passage: id | when filmed | length | rating | topic | what it says.
+Below are the scenes in the order they were filmed, then every candidate passage: id | when filmed | length | rating | topic | what it says.
 
 Reply with:
 - approach: how you went about it, in three to six sentences: what you took the description above to ask for, the shape you chose for the film, and what you left out and why. Write it for the filmmaker, who wants to follow your thinking.
 - outline: two or three sentences on the story the film tells: how it begins, what it builds to, how it ends. Use only what the passages contain.
-- script: the passage ids to use, in the order the film plays them. Keep to the order things happened unless moving a passage makes the story clearer (for example, a general explanation before the places it explains). Make each passage lead into the next. Never use two passages that say the same thing. Open with a passage that sets the scene or draws the viewer in, and finish on one that feels like an ending.
+- script: the passage ids to use, in the order the film plays them. Keep to the order things happened unless moving a passage makes the story clearer (for example, a general explanation before the places it explains). When the description above tells a made-up story, follow the order of that story instead, whatever order it was filmed in, and give nothing away early. Make each passage lead into the next. Never use two passages that say the same thing. Open with a passage that sets the scene or draws the viewer in, and finish on one that feels like an ending.
   Where the person making the film talks to the camera (introducing the trip, reacting to a place, summing up), those passages hold the film together: use them, above all to open and to close. The film's description above says what matters most: follow it.
 - reasons: for every passage in the script, its id and one sentence on why it is in the film at that point and how it leads on from the one before.
 - chapters: where each new part of the story begins (usually a new place): the id of its first passage and a title of at most 5 words.
 
 After the passages come the MOMENTS, if any: a few seconds where something happens (the first rip of the wrapping paper and the shriek that follows, candles blown out, a jump into the pool), logged frame by frame and already cut so the action and the reaction play whole, with their own sound where there is a reaction to hear. Each line gives: id | when filmed | length | strength | what happens, beat by beat.
-Moments are how the film shows instead of tells. Use the strongest where the story reaches that occasion: to open a chapter, to answer a passage that leads up to it, to end the film. They are short and do not count towards the minutes of passages. Put their ids in the script among the passages, in the order the film plays, and give each a reason. Never use two moments that show the same thing, and do not use a moment that only repeats what a passage next to it shows."""
+Moments are how the film shows instead of tells. Use the strongest where the story reaches that occasion: to open a chapter, to answer a passage that leads up to it, to end the film. They are short and do not count towards the time for passages. Put their ids in the script among the passages, in the order the film plays, and give each a reason. Never use two moments that show the same thing, and do not use a moment that only repeats what a passage next to it shows."""
 
 
 @dataclass
@@ -94,6 +98,8 @@ class Passage:
     show: list[int] = field(default_factory=list)  # media ids whose pictures fit the words
     kind: str = "talk"  # 'talk': things said | 'moment': something happening, cut around the action and the reaction
     heard: bool = True  # a moment whose own sound carries it (a reaction you hear)
+    covers: list[dict] = field(default_factory=list)  # where the model wrote the cut itself (see cutting): its cutaways, exactly
+    sound: str | None = None  # and how it sounds: None (its own sound), 'mixed' or 'muted'
 
     @property
     def seconds(self) -> float:
@@ -106,6 +112,11 @@ def _clock(t: float) -> str:
 
 def _length(t: float) -> str:
     return f"{int(t // 60)}m{int(t % 60):02d}s"
+
+
+def spell(minutes: float) -> str:
+    """A length in words: "90 seconds", "18 minutes". Rounded to minutes, a short film's would be lost."""
+    return f"{minutes * 60:.0f} seconds" if minutes < 3 else f"{minutes:.0f} minutes"
 
 
 def material(con: sqlite3.Connection, part_chars: int = PART_CHARS) -> tuple[list[str], dict]:
@@ -388,11 +399,26 @@ def moment_passages(con: sqlite3.Connection, passages: list[Passage]) -> list[Pa
 
 def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callable[[float, str], None] | None = None,
           note: Callable[[str], None] | None = None, look: Callable[[list[int]], None] | None = None,
-          enter: Callable[[str], None] | None = None) -> dict:
+          enter: Callable[[str], None] | None = None, music: bool = True) -> dict:
     """Both passes. Parts already read with the same content are not asked about again.
     Between them, `look` (if given) looks closely at the clips the passages want to show and
     those where people can be heard reacting, so the script can also be built from moments."""
     ep = llm.endpoint(settings, "planner")
+    from . import cutting
+
+    fell_back = ""
+    if settings.get("exact_cuts", True) and cutting.fits(con, settings, ep):
+        try:
+            result = cutting.write(con, settings, brief, ep, progress, note, enter, music)
+            con.execute("INSERT OR REPLACE INTO script_ai (key, digest, data) VALUES ('script', '', ?)", (json.dumps(result),))
+            con.commit()
+            return result
+        except (ValueError, llm.LLMError) as exc:
+            fell_back = f"The film could not be cut shot by shot ({exc}), so it was built from whole passages instead."
+            if note:
+                note(fell_back)
+            if enter:
+                enter("script")
     think = settings.get("planner_think")
     parts, ref = material(con, CLOUD_PART_CHARS if ep.provider in llm.PROVIDERS else PART_CHARS)
     if not parts:
@@ -453,7 +479,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     problem = ""
     if film is None:
         try:
-            film = _ask(ep, FILM_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), speech=budget / 60), listing, FILM_SCHEMA,
+            film = _ask(ep, FILM_SYSTEM.format(brief=brief, length=spell(float(settings["target_minutes"])), speech=spell(budget / 60)), listing, FILM_SCHEMA,
                         max_tokens=2500 + 10 * len(candidates), num_ctx=min(65536, 6144 + len(listing) // 2), think=think)
             _store(con, "film", digest, film)
         except Exception as exc:
@@ -468,14 +494,14 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
         more_digest = hashlib.sha1((digest + "|more").encode()).hexdigest()
         longer = _stored(con, "film:more", more_digest)
         if longer is None:
-            ask_more = (f"{listing}\n\nYOUR DRAFT SCRIPT: {', '.join(p.id for p in draft)}\nIt has {have / 60:.1f} minutes of passages; "
-                        f"the film needs about {budget / 60:.0f} minutes. Build the story out: add passages that take the viewer to more of "
+            ask_more = (f"{listing}\n\nYOUR DRAFT SCRIPT: {', '.join(p.id for p in draft)}\nIt has {spell(have / 60)} of passages; "
+                        f"the film needs about {spell(budget / 60)}. Build the story out: add passages that take the viewer to more of "
                         "the places, or let an explanation or reaction land, keeping the shape of your draft (replace a passage only for a "
                         "clearly better one). Reply in full again: approach, outline, the whole script in order, a reason for every passage, chapters.")
             if note:
-                note(f"The draft has {have / 60:.1f} of {budget / 60:.0f} minutes: asking for more")
+                note(f"The draft has {spell(have / 60)} of speech, and there is room for {spell(budget / 60)}: asking for more")
             try:
-                longer = _ask(ep, FILM_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), speech=budget / 60), ask_more, FILM_SCHEMA,
+                longer = _ask(ep, FILM_SYSTEM.format(brief=brief, length=spell(float(settings["target_minutes"])), speech=spell(budget / 60)), ask_more, FILM_SCHEMA,
                               max_tokens=2500 + 10 * len(candidates), num_ctx=min(65536, 6144 + len(ask_more) // 2), think=think)
                 _store(con, "film:more", more_digest, longer)
             except Exception:
@@ -492,6 +518,7 @@ def write(con: sqlite3.Connection, settings: dict, brief: str, progress: Callabl
     for p in chosen:  # passages added to fill the time were not the model's choice
         if p.id not in picked:
             reasons[p.id] = "Added to fill the film's time: one of the best-rated passages left over, placed where it happened."
+    problem = " ".join(p for p in (fell_back, problem) if p)
     result = {"outline": film.get("outline") or "", "approach": film.get("approach") or "", "chapters": chapters,
               "passages": [asdict(p) for p in chosen], "reasons": {k: v for k, v in reasons.items() if k in chosen_ids},
               "scenes": scenes, "considered": [{"id": p.id, "topic": p.topic, "summary": p.summary, "rating": p.rating, "seconds": round(p.seconds, 1),

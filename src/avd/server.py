@@ -1025,7 +1025,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                     return next((it["id"] for it in items if it["media_id"] == pas.media_id and (it["role"] == "talk" or pas.kind == "moment")
                                  and min(it["src_out"], pas.src_out) - max(it["src_in"], pas.src_in) > 0.5 * pas.seconds), None)
                 by_id = {pas.id: pas for pas in s["passages"]}
-                written = {"outline": s["outline"], "approach": s.get("approach", ""), "model": s.get("model"), "problem": s.get("problem"),
+                written = {"outline": s["outline"], "approach": s.get("approach", ""), "model": s.get("model"), "problem": s.get("problem"), "exact": bool(s.get("exact")),
                            "chapters": [{"title": ch["title"], "item": item_for(by_id[ch["at"]])} for ch in s["chapters"] if ch["at"] in by_id],
                            "passages": [{"topic": pas.topic, "summary": pas.summary, "text": pas.text, "seconds": pas.seconds,
                                          "rating": pas.rating, "when": pas.when, "item": item_for(pas)} for pas in s["passages"]]}
@@ -1096,7 +1096,7 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
                 at += length
             head = {"model": written.get("model"), "outline": written.get("outline", ""), "approach": written.get("approach", ""),
                     "scenes": written.get("scenes", []), "considered": written.get("considered", []), "problem": written.get("problem", ""),
-                    "parts": written.get("parts"), "candidates": written.get("candidates")} if written else None
+                    "exact": bool(written.get("exact")), "parts": written.get("parts"), "candidates": written.get("candidates")} if written else None
             return {"title": p.name, "telling": p.settings.get("telling") or "highlights", "seconds": round(at, 2), "script": head, "shots": shots}
         finally:
             c.close()
@@ -1122,15 +1122,9 @@ def create_app(workspace: Path, project: Project | None = None) -> FastAPI:
             raise HTTPException(404, "That shot is no longer in the film.")
         limit = row["duration"] if row["kind"] == "video" else 30.0
         a, b = max(0.0, body.src_in), min(limit or body.src_out, body.src_out)
-        if b - a < 0.5:
+        if b - a < edit.SHORTEST:
             raise HTTPException(400, "A shot needs to last at least half a second.")
-        # Cutaways stay with the words they cover when the start moves.
-        shift = row["src_in"] - a
-        covers = [{**cv, "at": round(cv["at"] + shift, 3)} for cv in json.loads(row["covers"] or "[]")]
-        covers = [cv for cv in covers if 0 <= cv["at"] < b - a - 0.5]
-        c.execute("UPDATE edit_items SET src_in = ?, src_out = ?, manual = 1, covers = ? WHERE id = ?",
-                  (a, b, json.dumps(covers) if covers else None, body.id))
-        c.commit()
+        edit.trim(c, body.id, a, b)
         out = edit_payload(c)
         c.close()
         return out

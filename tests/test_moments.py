@@ -170,7 +170,7 @@ def test_the_script_can_be_built_from_moments(film, monkeypatch):  # noqa: F811
         return planner(ep, system, user, images, schema, **kw)
 
     monkeypatch.setattr(llm, "chat", chat)
-    proj.settings.update(telling="story")
+    proj.settings.update(telling="story", exact_cuts=False)
     stages = []
     looked = []
     result = script.write(con, proj.settings, "x", look=lambda ids: (looked.append(ids), moments.look_at(con, proj.root, proj.settings, ids)),

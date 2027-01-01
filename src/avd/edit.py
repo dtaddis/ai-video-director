@@ -2,7 +2,7 @@
 
 Two steps. `candidates` proposes moments worth using: stretches of speech cut on
 sentence boundaries, steady well-lit stretches of video, and photos. `plan` then
-shares the film's running time out across the year's events and fills each share
+shares the film's running time out across the events filmed and fills each share
 with the best candidates, mixing speech, video over music, and photos.
 
 Shots are chosen for what happens in them. Where the vision model looked closely at a clip,
@@ -25,6 +25,7 @@ PAD_IN, PAD_OUT = 0.25, 0.4  # breathing room around speech, seconds
 TALK_GAP = 0.8  # pauses shorter than this stay inside one spoken moment
 TALK_MAX = 12.0
 BROLL_LEN = 4.0
+SHORTEST = 0.5  # seconds: a shot needs to last at least this long
 EDGE = 0.5  # skip the wobble at the very start and end of a recording
 
 
@@ -240,7 +241,7 @@ def candidates(con: sqlite3.Connection, root: Path) -> list[Candidate]:
                 found.append(Candidate(mid, "broll", w["t0"], w["t1"], score, when, event))
 
         # Prefer your own footage: clips that arrived through a messaging app are small,
-        # heavily compressed, and sometimes forwards rather than family moments.
+        # heavily compressed, and sometimes forwards rather than their own footage.
         handicap = (0.85 if m["origin"] == "whatsapp" else 1.0) * (0.85 if min(m["width"] or 0, m["height"] or 0) < 700 else 1.0)
         for c in found:
             c.score *= handicap
@@ -265,7 +266,8 @@ def cards_seconds(settings: dict) -> float:
 
 def _budgets(weights: dict, total: float, max_share: float, floor: float) -> dict:
     """Share `total` seconds out in proportion to weight, capping any one event and
-    dropping events whose share would be too short to show anything."""
+    dropping events whose share would be too short to show anything. With only a few events the
+    cap rises to twice an equal share: a film shot in one afternoon is all one event."""
     live = dict(weights)
     for _ in range(20):
         if not live:
@@ -279,7 +281,7 @@ def _budgets(weights: dict, total: float, max_share: float, floor: float) -> dic
                 del live[k]
             continue
         break
-    cap = max_share * total
+    cap = max(max_share, min(1.0, 2.0 / len(live))) * total
     for _ in range(5):
         over = {k: s for k, s in shares.items() if s > cap}
         if not over:
@@ -300,8 +302,8 @@ def plan(cands: list[Candidate], settings: dict, keep: list[Candidate] | None = 
          event_weights: dict | None = None) -> list[Candidate]:
     """Choose and order the moments that make the film.
 
-    The year's events each get a share of the running time. Speech and photos are then
-    chosen across the whole year, best first, up to their share of the film, so the mix
+    The events each get a share of the running time. Speech and photos are then
+    chosen across all of them, best first, up to their share of the film, so the mix
     comes out right overall rather than event by event. Video over music fills what is
     left of each event's share."""
     photo_len = float(settings["photo_seconds"])
@@ -596,6 +598,22 @@ def plan_story(passages: list, cands: list[Candidate], settings: dict, keep: lis
     return chosen
 
 
+def plan_exact(passages: list, base: str, keep: list[Candidate] | None = None) -> list[Candidate]:
+    """The film exactly as the model cut it (see cutting): every piece as it is, in its order, with
+    nothing added. A piece you have since changed by hand is there already, as you left it."""
+    from .cutting import slot
+
+    chosen: list[Candidate] = list(keep or [])
+    for k, p in enumerate(passages):
+        if p is None or any(c.media_id == p.media_id and min(c.src_out, p.src_out) - max(c.src_in, p.src_in) > 0.5 * min(c.seconds, p.seconds)
+                            for c in keep or []):
+            continue
+        chosen.append(Candidate(p.media_id, "talk" if p.heard else "broll", p.src_in, p.src_out, 2.0, p.when, p.event_id, text=p.text,
+                                order_at=slot(base, k), covers=list(p.covers), moment=p.summary if p.kind == "moment" else "", sound=p.sound))
+    chosen.sort(key=order_key)
+    return chosen
+
+
 def order_key(c) -> tuple:
     """Film order: the shot you chose to open with, then everything by date, then the one you chose to close with."""
     anchor = c.anchor if isinstance(c, Candidate) else c["anchor"]
@@ -741,8 +759,14 @@ def build(con: sqlite3.Connection, root: Path, settings: dict) -> list[Candidate
         rejected = {r["media_id"]: [] for r in con.execute("SELECT media_id FROM edit_rejects")}
         for r in con.execute("SELECT media_id, src_in, src_out FROM edit_rejects"):
             rejected[r["media_id"]].append((r["src_in"], r["src_out"]))
-        passages = [p for p in written["passages"]
-                    if _spans_overlap(p.src_in, p.src_out, rejected.get(p.media_id, [])) < 0.5 * p.seconds]
+        def wanted(p) -> bool:
+            return _spans_overlap(p.src_in, p.src_out, rejected.get(p.media_id, [])) < 0.5 * p.seconds
+
+        if written.get("exact"):
+            items = plan_exact([p if wanted(p) else None for p in written["passages"]], written["base"], kept)
+            save(con, items)
+            return items
+        passages = [p for p in written["passages"] if wanted(p)]
         durations = {r["id"]: {"duration": r["duration"]} for r in con.execute(f"SELECT id, duration FROM media m WHERE kind = 'video' AND {db.ACTIVE} AND (choice IS NULL OR choice != 'exclude')")}
         items = plan_story(passages, cands, settings, keep=kept, media=durations)
     else:
@@ -829,6 +853,18 @@ def remove(con: sqlite3.Connection, item_id: int, never: bool = False) -> bool:
         con.execute("DELETE FROM edit_items WHERE media_id = ?", (row["media_id"],))
     con.commit()
     return True
+
+
+def trim(con: sqlite3.Connection, item_id: int, src_in: float, src_out: float) -> None:
+    """Change the part of its file a shot plays, and lock it. Its cutaways stay with the words
+    they cover when the start moves."""
+    row = con.execute("SELECT src_in, covers FROM edit_items WHERE id = ?", (item_id,)).fetchone()
+    shift = row["src_in"] - src_in
+    covers = [{**cv, "at": round(cv["at"] + shift, 3)} for cv in json.loads(row["covers"] or "[]")]
+    covers = [cv for cv in covers if 0 <= cv["at"] < src_out - src_in - 0.5]
+    con.execute("UPDATE edit_items SET src_in = ?, src_out = ?, manual = 1, covers = ? WHERE id = ?",
+                (src_in, src_out, json.dumps(covers) if covers else None, item_id))
+    con.commit()
 
 
 def duplicate(con: sqlite3.Connection, item_id: int) -> int | None:

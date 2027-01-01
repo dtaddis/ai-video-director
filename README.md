@@ -5,8 +5,9 @@
 # AI Video Director
 
 Point it at a folder of photos and videos, give it your music, and it directs a film: it watches every
-clip, listens to what is said, works out which moments matter, and cuts them together. Make a highlights film of the
-family's year, or a story told through what people say, such as a tour, a documentary or a vlog.
+clip, listens to what is said, works out which moments matter, and cuts them together. Make a highlights film of a
+party, a trip or a whole year, a story told through what people say, such as a tour or a documentary, or a short film
+you acted out in the garden.
 
 Everything runs on your own computer. Nothing is uploaded unless you choose an online planner, and that is sent only text.
 
@@ -32,10 +33,13 @@ uv run avd app
    the action and the reaction) so shots start and end where an editor would cut. *Quick* takes about half an hour,
    *Standard* watches everything, and *Deep* takes hours.
 2. **Direct** hands all of that, as text, to a planning model. It picks the events and moments, and tells you what it
-   chose, what it left out and why. For a story film it writes a script from whole spoken passages.
+   chose, what it left out and why. A story film from up to an hour of footage is cut shot by shot, to a tenth of a
+   second, from a log of who says what and when; it then plays the cut back to itself and fixes what is wrong. A
+   longer library is read in parts and built from whole spoken passages.
 3. **Make these changes** fine-tunes a cut you mostly like. Say what you want in plain words ("Bring back the shot of
    Sam blowing out the candles", "At 2:30, show the view from the top of the hill") and only those shots change.
-   Nothing is taken out unless you ask, and a time you name is kept.
+   It can add, move, trim, silence or take out shots, and a request that only adds never costs
+   you another shot.
 4. **Render** makes an MP4 with speech levelled and music dipped under it, or exports a timeline (FCPXML) for
    DaVinci Resolve with every shot still editable.
 
@@ -59,8 +63,8 @@ Every step is also a command: see `uv run avd --help`.
 
 Photos, frames and audio only go to models on this computer, unless you change that yourself. Planning is local too by
 default. You can choose Claude or an OpenAI model to plan instead: the app asks first, then sends words only
-(transcripts, descriptions, file names, dates, people's names and your notes), never a picture or a sound. That needs
-your own API key, and the service charges your account.
+(transcripts, descriptions, file names, dates, people's names and your notes), never a picture or a sound. The
+model on this computer does all the watching and writes down what it sees. That needs your own API key, and the service charges your account.
 
 A project saves as one `.avdp` file holding its settings, what the app learned and its preview frames, but not your
 originals. These files and the `projects/` folder are git-ignored: never commit anyone's media, transcripts or face data.

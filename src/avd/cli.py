@@ -18,7 +18,7 @@ from .project import Project, find_project, slugify
 from .runlock import RunLock
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
-                  help="Turn a year of family photos and videos into a highlights film, entirely on this computer.")
+                  help="Turn your photos and videos into a finished film, entirely on this computer.")
 
 
 def utf8_output() -> None:
@@ -544,14 +544,14 @@ def export(project: ProjectOpt = None):
 # decides what the film is about, then the film is built. A film told through what people say
 # also has its script written from every line spoken; between reading what was said and writing
 # the script, the clips the passages want to show get a close look if the scan has not given them one.
-DIRECT_STAGES = [("read", "Reading each event", 0.85), ("year", "Weighing up the year", 0.1), ("build", "Building the film", 0.05)]
-STORY_STAGES = [("read", "Reading each event", 0.3), ("year", "Weighing up the year", 0.04), ("script", "Reading what was said", 0.3),
-                ("look", "Looking closely at the clips the script wants", 0.2), ("film", "Writing the script", 0.12), ("build", "Building the film", 0.04)]
+DIRECT_STAGES = [("read", "Reading each event", 0.85), ("weigh", "Weighing up the events", 0.1), ("build", "Building the film", 0.05)]
+STORY_STAGES = [("read", "Reading each event", 0.3), ("weigh", "Weighing up the events", 0.04), ("script", "Reading what was said", 0.3),
+                ("look", "Looking closely at the footage", 0.2), ("film", "Writing the script", 0.12), ("build", "Building the film", 0.04)]
 
 
 @app.command()
 def direct(project: ProjectOpt = None):
-    """The considered cut: the planning model reads what the scan found, decides what the year's
+    """The considered cut: the planning model reads what the scan found, decides what the
     film is about and which moments tell it, then the edit is built. Run a scan first. Safe to stop and re-run."""
     from . import director, edit, moments, script
     from .runstatus import Status
@@ -589,7 +589,7 @@ def direct(project: ProjectOpt = None):
         written = None
         if story:
             enter("script")
-            written = script.write(con, proj.settings, director._brief(proj.settings, con), write, note, look=look, enter=enter)
+            written = script.write(con, proj.settings, director._brief(proj.settings, con), write, note, look=look, enter=enter, music=bool(proj.music))
             if written["problem"]:
                 note(written["problem"])
             if written["outline"]:
@@ -676,7 +676,7 @@ def revise(
         lock.release()
     st.finish(**{**(before.get("summary") or {}), "minutes": s["seconds"] / 60, "shots": s["items"],
                  "revised": {"asked": request, **done}})
-    console.print(f"{done['made']} changes made. Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
+    console.print(f"{done['made']} {'change' if done['made'] == 1 else 'changes'} made. Film: {s['seconds'] / 60:.1f} minutes, {s['items']} shots")
 
 
 @app.command()

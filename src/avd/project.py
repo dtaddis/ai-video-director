@@ -27,7 +27,7 @@ DEFAULT_SETTINGS = {
     "allow_cloud_vision": False,  # pictures only ever go to this computer unless this is switched on
     "brief": "",  # in your words: who you are and what matters in this film
     "mood": "",  # the feeling you want, e.g. "Warm and nostalgic"; guides which moments are chosen
-    "story": "",  # the planning model's outline of the year, written when it directs the film
+    "story": "",  # the planning model's outline of the film, written when it directs the film
     "describe_parallel": 2,  # requests sent to the model at once
     "scan_level": "quick",  # quick | standard | deep: how thoroughly the footage is gone through (see pipeline.LEVELS)
     # Only media taken between these dates (YYYY-MM-DD, inclusive) is used; empty means no limit
@@ -39,7 +39,7 @@ DEFAULT_SETTINGS = {
     "mixed_share": 0.25,  # how much is video with its own sound mixed with the music; the rest of the video plays muted under it
     "photo_share": 0.10,
     "photo_seconds": 2.5,
-    "max_event_share": 0.10,  # no single day takes more than this much of the film
+    "max_event_share": 0.10,  # no single event takes more than this much of the film (more when there are only a few: see edit._budgets)
     # Sound. Loudness targets are in dB below full scale; lower numbers are quieter.
     "speech_db": -18.0,  # speech is brought up to about this level
     "music_db": -24.0,  # the music sits here, comfortably under speech
@@ -49,7 +49,8 @@ DEFAULT_SETTINGS = {
     "event_fades": True,  # fade down and up around events that get a sequence
     "telling": "highlights",  # highlights: music-led, the best moments | story: told through what people say
     "story_share": 0.6,  # in a story, the share of the film that is people speaking
-    "planner_provider": "local",  # local: a model on this computer | claude / openai: Anthropic's Claude or an OpenAI model reads the words (never the pictures)
+    "planner_provider": "local",  # local: a model on this computer | claude / openai: Anthropic's Claude or an OpenAI model reads the words
+    "exact_cuts": True,  # in a story, the planner writes the cut piece by piece when it can take in all the footage at once (see cutting)
     "cloud_model": "claude-opus-5-5",  # which Claude plans, when planner_provider is claude
     "openai_model": "gpt-5.1",  # which OpenAI model plans, when planner_provider is openai
     "crossfades": "sometimes",  # never | sometimes | often: cross-fade between shots within an event

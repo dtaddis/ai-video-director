@@ -118,8 +118,8 @@ async function loadPeople() {
 // How much a person matters to the film. The icon is shown wherever the person is.
 const TIERS = [
   { key: 'star', icon: '★', label: 'Star', hint: 'The film is about them' },
-  { key: 'costar', icon: '✦', label: 'Co-star', hint: 'Close family, in most of the story' },
-  { key: 'character', icon: '●', label: 'Plot character', hint: 'Matters in some events: grandparents, close friends' },
+  { key: 'costar', icon: '✦', label: 'Co-star', hint: 'In most of the story' },
+  { key: 'character', icon: '●', label: 'Plot character', hint: 'Matters in some scenes or events' },
   { key: 'extra', icon: '○', label: 'Extra', hint: 'Recognised, but not someone to seek out' },
 ];
 const tierOf = key => TIERS.find(t => t.key === key);
@@ -980,7 +980,7 @@ function addRow(placeholder, pickLabel, kind, endpoint) {
 function renderSetup() {
   const page = h('div', { class: 'page' }, h('img', { class: 'hero', src: 'img/logo-wide.png', alt: 'AVD - AI Video Director' }));
   view.append(page);
-  const nameInput = h('input', { type: 'text', placeholder: 'e.g. Family Video 2026' });
+  const nameInput = h('input', { type: 'text', placeholder: 'e.g. A Week in Wales' });
   const create = () => nameInput.value.trim() && act(async () => {
     const st = await api('/api/projects', { name: nameInput.value });
     S.items = []; S.people = [];
@@ -1231,7 +1231,7 @@ function renderSetup() {
   };
   const newProject = async () => {
     if (!(await settle())) return;
-    const name = await ask('Name the new project', ['Create', 'Cancel'], 'e.g. Family Video 2027');
+    const name = await ask('Name the new project', ['Create', 'Cancel'], 'e.g. A Week in Wales');
     if (!name) return;
     try { applyState(await api('/api/projects', { name })); } catch (err) { toast(err.message); return; }
     S.items = []; S.people = [];
@@ -1255,13 +1255,13 @@ function renderSetup() {
       S.project.summary.outside ? h('div', { class: 'dim small', style: 'margin-top:6px' }, `${num(S.project.summary.outside)} files fall outside these dates and are ignored.`) : null),
     h('div', { class: 'card' }, h('h2', {}, 'The film'),
       h('label', { class: 'field' }, 'Desired length',
-        h('span', {}, h('input', { type: 'number', min: 1, max: 120, step: 1, value: set.target_minutes, style: 'width:80px', 'aria-label': 'Desired length in minutes',
+        h('span', {}, h('input', { type: 'number', min: 0.5, max: 120, step: 0.5, value: set.target_minutes, style: 'width:80px', 'aria-label': 'Desired length in minutes',
           onchange: e => save({ target_minutes: +e.target.value }) }), ' minutes')),
       h('label', { class: 'field' }, 'How the film is told',
         h('select', { 'aria-label': 'How the film is told', style: 'max-width:420px',
           onchange: e => save({ telling: e.target.value }).then(() => show('setup')) },
           h('option', { value: 'highlights', selected: set.telling !== 'story' }, 'Highlights: the best moments, set to music'),
-          h('option', { value: 'story', selected: set.telling === 'story' }, 'A story told through what is said (documentary, tour, vlog)'))),
+          h('option', { value: 'story', selected: set.telling === 'story' }, 'A story told through what is said (documentary, tour, vlog, short film)'))),
       ...(set.telling === 'story'
         ? [mixPie()]
         : [share('photo_share', 'Photos and video', 0, 60, 0.1, v => `${v} % photos · ${100 - v} % video`), mixPie()]),
@@ -1270,9 +1270,9 @@ function renderSetup() {
         'Long passages cut away to the pictures being talked about while the words carry on.') : null,
       h('div', { class: 'field' }, h('span', {}, 'Mood'), moodInput),
       moodChips,
-      h('label', { class: 'field', style: 'margin-top:14px' }, 'About your family, and what matters in this film',
-        h('textarea', { rows: 4, value: set.brief || '', 'aria-label': 'About your family and what matters',
-          placeholder: 'For example: We are a family of four: Mum, Dad, and two daughters aged 7 and 3. The film is for the grandparents at Christmas. Birthdays, holidays and school events matter most, and we love the funny things the girls say.',
+      h('label', { class: 'field', style: 'margin-top:14px' }, 'What this film is about, and what matters in it',
+        h('textarea', { rows: 4, value: set.brief || '', 'aria-label': 'What this film is about and what matters in it',
+          placeholder: 'For example: A made-up story about a pirate who loses his map. Tell it in order, and leave out anything said by the person filming. Or: Our week in Wales, for the grandparents. The beach days and the funny things the girls say matter most.',
           onchange: e => save({ brief: e.target.value }) })),
       h('p', { class: 'dim small' }, 'The mood and your notes are read by the planning model each time it directs the film. Rank the people who matter in the People tab.'),
       plannerPicker(set, save)),
@@ -1495,13 +1495,14 @@ async function renderFilm() {
 
 
 // Who plans the film: a model on this computer (the default, nothing leaves it), or Claude or an
-// OpenAI model in the cloud, which read the words only: transcripts, descriptions written here, dates and your notes.
+// OpenAI model in the cloud, which read words only: transcripts, descriptions written here, dates and
+// your notes. The model on this computer does all the watching (see eyes.py).
 const CLOUDS = {
   claude: { name: 'Claude', company: 'Anthropic', keyHint: 'sign in with `ant auth login`' },
   openai: { name: 'OpenAI', company: 'OpenAI', keyHint: 'create one at platform.openai.com' },
 };
 const cloudWarning = c => `Planning with ${c.name} sends text to ${c.company}: every word transcribed from your videos, the descriptions this computer wrote of your clips and photos, file names, dates, the names you gave people, and your notes about the film. `
-  + `No photo, video, frame or sound is ever sent: watching stays on this computer. ${c.company} charges your account for each Direct; answers are remembered, so running it again costs nothing unless something changed.`;
+  + `No photo, video, frame or sound is ever sent: the model on this computer does all the watching. ${c.company} charges your account for each Direct; answers are remembered, so running it again costs nothing unless something changed.`;
 
 function plannerPicker(set, save) {
   const provider = CLOUDS[set.planner_provider] ? set.planner_provider : 'local';
@@ -1620,7 +1621,7 @@ function scriptCard(sc) {
     list.append(h('li', { class: item ? '' : 'gone' },
       h('div', {}, h('b', {}, p.topic || 'Passage'), h('span', { class: 'dim small' }, ` · ${fmtSecs(p.seconds)}${item ? '' : ' · no longer in the film'}`)),
       h('div', { class: 'small' }, p.summary),
-      h('details', {}, h('summary', { class: 'dim small' }, 'What is said'), h('div', { class: 'small quote' }, `“${p.text}”`)),
+      p.text ? h('details', {}, h('summary', { class: 'dim small' }, 'What is said'), h('div', { class: 'small quote' }, `“${p.text}”`)) : null,
       item ? h('button', { class: 'small', onclick: () => openTrim(item) }, 'Open') : null));
   }
   return h('div', { class: 'card' }, h('div', { class: 'toolbar', style: 'margin-top:0' }, h('h2', { style: 'margin:0;flex:1' }, 'The script'),
@@ -1628,8 +1629,8 @@ function scriptCard(sc) {
     sc.approach ? h('details', {}, h('summary', {}, 'How it went about it'), h('p', {}, sc.approach)) : null,
     sc.outline ? h('p', {}, sc.outline) : null,
     sc.problem ? h('p', { class: 'small', style: 'color:var(--bad)' }, sc.problem) : null,
-    h('p', { class: 'dim small' }, `${sc.passages.length} passages, ${fmtDur(sc.passages.reduce((s, p) => s + p.seconds, 0))} of speech, chosen by ${sc.model || 'the planning model'}. `,
-      'Take a passage out on the Timeline and it is not used again when you rebuild.'),
+    h('p', { class: 'dim small' }, `${sc.passages.length} ${sc.exact ? 'shots' : 'passages'}, ${fmtDur(sc.passages.reduce((s, p) => s + p.seconds, 0))}${sc.exact ? ', cut' : ' of speech, chosen'} by ${sc.model || 'the planning model'}. `,
+      sc.exact ? 'Take a shot out on the Timeline and it is not used again when you rebuild.' : 'Take a passage out on the Timeline and it is not used again when you rebuild.'),
     list);
 }
 
@@ -1659,7 +1660,7 @@ async function openFullScript() {
       h('ol', { class: 'small' }, ...sc.scenes.map(s => h('li', {}, s.replace(/^Part \d+: /, ''))))));
     if (sc.considered && sc.considered.length) {
       const used = sc.considered.filter(c => c.chosen).length;
-      plan.push(h('details', {}, h('summary', {}, `Passages it considered: ${sc.considered.length}, of which ${used} are in the film`),
+      plan.push(h('details', {}, h('summary', {}, `${sc.exact ? 'Clips' : 'Passages'} it considered: ${sc.considered.length}, of which ${used} are in the film`),
         h('table', { class: 'considered small' }, h('tr', {}, h('th', {}, ''), h('th', {}, 'Rating'), h('th', {}, 'Length'), h('th', {}, 'What it is')),
           ...sc.considered.map(c => h('tr', { class: c.chosen ? 'chosen' : '' },
             h('td', {}, c.chosen ? '✓' : ''), h('td', {}, '★'.repeat(c.rating)), h('td', {}, fmtSecs(c.seconds)),
@@ -1780,7 +1781,8 @@ async function pollSmart() {
   const wasRunning = F.smartRunning;
   F.smartRunning = r.running;
   if (wasRunning && !r.running && r.done) {  // it finished while we watched: show the new film
-    if (r.revising) F.changes = '';  // those changes are made
+    // Those changes are made. When none could be, what you typed stays, to put another way.
+    if (r.revising && ((r.summary || {}).revised || {}).made) F.changes = '';
     try { F.data = await api('/api/edit'); } catch { /* keep what we have */ }
     drawFilm($('.page'));
     pollRender();
@@ -1796,7 +1798,7 @@ function drawSmart(r) {
   if (!box) return;
   const total = r.described + r.describe_pending;
   const where = r.planner_elsewhere
-    ? 'Clips and photos are watched on this computer. Planning sends text only (descriptions and transcripts, never pictures) to ' + (({ claude: 'Anthropic.', openai: 'OpenAI.' })[S.project.settings.planner_provider] || 'the service you configured.')
+    ? 'Clips and photos are watched on this computer. Planning sends ' + 'text only (descriptions and transcripts, never pictures) to ' + (({ claude: 'Anthropic.', openai: 'OpenAI.' })[S.project.settings.planner_provider] || 'the service you configured.')
     : 'Everything runs on this computer.';
   const lastLevel = LEVELS.find(l => l.key === (r.scan || {}).level);  // the level the last scan ran at, if it ran from the Scan tab
   const facts = `${lastLevel ? `From a ${lastLevel.name.toLowerCase()} scan` : 'Scanned so far'}: ${num(r.described)} of ${num(total)} clips and photos watched · ${num(r.looked || 0)} looked at closely · ${num(r.people || 0)} people · ${num(r.voices)} voices · ${num(r.events)} events read`;
@@ -1823,7 +1825,7 @@ function drawSmart(r) {
     onclick: () => run({ action: 'revise', request: F.changes || '' }) }, 'Make these changes');
   const changes = hasCut ? h('div', { class: 'changes' },
     h('textarea', { rows: 2, value: F.changes || '', 'aria-label': 'Changes to make to this cut',
-      placeholder: 'Changes to this cut, in your own words. "Bring back the shot of Sam blowing out the candles." "At 2:30, show the view from the top of the hill." "Take out the second car journey."',
+      placeholder: 'Changes to this cut, in your own words. "Bring back the shot of Sam blowing out the candles." "At 2:30, show the view from the top of the hill." "Take out the second car journey." "Start from the shot at 0:06."',
       oninput: e => { F.changes = e.target.value; makeBtn.disabled = !e.target.value.trim() || !!sc.running; },
       onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !makeBtn.disabled) makeBtn.click(); } }),
     makeBtn) : '';
@@ -1838,9 +1840,11 @@ function drawSmart(r) {
       : r.stopped && r.revising ? h('div', { class: 'small dim' }, 'Stopped before the changes were made.')
       : (r.message && !r.done ? h('div', { class: 'small dim' }, r.message) : ''),
     rev ? h('div', { class: 'summary' },
-      h('div', {}, h('b', {}, 'Last changes: '), rev.summary || `${num(rev.made)} ${rev.made === 1 ? 'change' : 'changes'} made.`,
+      h('div', {}, h('b', {}, 'Last changes: '), rev.summary || (rev.made ? `${num(rev.made)} ${rev.made === 1 ? 'change' : 'changes'} made.` : 'nothing was changed.'),
         ` The film is now ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots.`),
       rev.unmet && rev.unmet.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Not done: '), rev.unmet.join(' ')) : null,
+      ...(rev.skipped || []).map(s => h('div', { style: 'margin-top:6px' }, s)),
+      !rev.made && !(rev.unmet || []).length && !(rev.skipped || []).length ? h('div', { style: 'margin-top:6px' }, 'The planning model did not suggest any change for this. Try naming the shot or the time, such as "take out the shot at 0:19".') : null,
       h('div', { class: 'dim small', style: 'margin-top:6px' }, `You asked: ${rev.asked}`),
       sum.events == null ? h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `What it changed, and why (${(r.notes || []).length} notes)`), feed(r.notes)) : null) : '',
     sum && sum.events != null ? h('div', { class: 'summary' },
@@ -1848,7 +1852,7 @@ function drawSmart(r) {
         : `Last time: ${sum.minutes.toFixed(1)} minutes in ${num(sum.shots)} shots, from ${num(sum.events)} events, in ${fmtDur(r.elapsed || 0)}. ${num(sum.left_out)} events were left out as routine or empty.`),
       sum.headline && sum.headline.length ? h('div', { style: 'margin-top:6px' }, h('b', {}, 'Headline events: '), sum.headline.join(' · ')) : null,
       h('details', { style: 'margin-top:8px' }, h('summary', { class: 'dim' }, `Everything it decided, and why (${(r.notes || []).length} notes)`), feed(r.notes))) : '',
-    h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Reading a whole year for the first time takes a while; directing again afterwards is quick, as unchanged events are remembered. `,
+    h('div', { class: 'small dim', style: 'margin-top:8px' }, `${where} Reading a large library for the first time takes a while; directing again afterwards is quick, as unchanged events are remembered. `,
       `Models: ${r.vision_model} to watch, ${r.planner_model} to plan. `,
       h('a', { class: 'link', title: 'Chooses shots by sharpness, steadiness, faces and clear speech, without the models', onclick: async () => {
         try { F.data = await api('/api/edit/build', {}); } catch (err) { toast(err.message); return; }

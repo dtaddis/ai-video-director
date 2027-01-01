@@ -75,9 +75,9 @@ def test_direct_decides_and_says_why(film, monkeypatch):  # noqa: F811
     r = CliRunner().invoke(cli.app, ["direct", "--project", str(proj.root)])
     assert r.exit_code == 0, r.output
     st = json.loads((proj.root / "output" / "direct.json").read_text(encoding="utf-8"))
-    assert st["done"] and [s["key"] for s in st["stages"]] == ["read", "year", "build"]
+    assert st["done"] and [s["key"] for s in st["stages"]] == ["read", "weigh", "build"]
     text = "\n".join(st["notes"])
-    for said in ("Working from a quick scan", "importance 5 of 5. The birthday is the day of the year.", "The story of the year: A summer of days out.",
+    for said in ("Working from a quick scan", "importance 5 of 5. The birthday is the day of the year.", "The story: A summer of days out.",
                  "Headline: ", "The party everyone remembers.", "The film: ", "Most screen time: "):
         assert said in text, said
     assert st["summary"]["headline"] == ["Sixth birthday party"]

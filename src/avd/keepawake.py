@@ -1,4 +1,4 @@
-"""Stop the computer going to sleep while a long job runs. Analysing a year of
+"""Stop the computer going to sleep while a long job runs. Analysing a lot of
 footage takes hours, and a sleeping machine silently stops it. The request ends
 with the job; it never changes your power settings."""
 from __future__ import annotations

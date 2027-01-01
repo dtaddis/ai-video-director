@@ -16,14 +16,14 @@ CHUNK = 45.0  # seconds of video described per request
 FRAMES = 8  # frames shown to the model per request
 CLIP_KINDS = ["family_moment", "performance_or_event", "scenery_or_place", "screen_recording", "forwarded_or_meme", "other"]
 PHOTO_KINDS = ["family_photo", "scenery_or_place", "food_or_object", "screenshot", "document", "forwarded_or_meme", "other"]
-JUNK = {"screen_recording", "forwarded_or_meme", "screenshot", "document"}  # not footage of this family's life
+JUNK = {"screen_recording", "forwarded_or_meme", "screenshot", "document"}  # not footage they took themselves
 
 SYSTEM = (
-    "You describe home videos and photos for a family's private video diary. Be concrete and factual: "
+    "You describe someone's own videos and photos for a film they are making from them: home videos, a trip, an event, or a short film they are acting out themselves. Be concrete and factual: "
     "say what is actually visible and audible. Where a name is written on a frame next to a face, use that name; "
-    "never invent names. Clips that are not footage of this family's own life (memes, forwarded videos, adverts, "
+    "never invent names. Clips that are not their own footage (memes, forwarded videos, adverts, "
     "screen recordings, documents) must be labelled as such.\n"
-    "Score 'interest' strictly, as a family choosing the highlights of a whole year would. Smiling people are normal "
+    "Score 'interest' strictly, as an editor choosing the best of a large collection would. Smiling people are normal "
     "and do not raise the score. 1 = unusable or empty: blurred, accidental, nothing happens. 2 = dull: people or "
     "scenery with nothing going on. 3 = a nice ordinary moment; this is the usual score and most things get it. "
     "4 = something specific is happening: a clear reaction, a joke, a performance, an achievement, a special occasion "
@@ -35,17 +35,17 @@ SYSTEM = (
     "Keep the other answers short. activity, setting, mood: at most 4 words each. occasion: at most 3 words naming the occasion "
     "(for example 'birthday party', 'Christmas', 'beach holiday', 'school play'), or exactly 'none' when it is an "
     "ordinary day. Do not explain your ratings and do not repeat the date.\n"
-    "Choose 'kind' carefully. family_moment / family_photo: real footage or photos of people's lives, including selfies, "
-    "meals, outings and children playing. performance_or_event: a live show, play, concert, match or ceremony that "
+    "Choose 'kind' carefully. family_moment / family_photo: their own footage or photos of people, including selfies, "
+    "meals, outings, children playing, and people in costume acting out a scene for a film of their own. performance_or_event: a live show, play, concert, match or ceremony that "
     "someone attended and filmed in person. scenery_or_place: views, buildings or nature where no person is the subject. "
     "food_or_object: a close-up of a thing. screenshot / screen_recording: a capture of a phone, computer, television or "
-    "game screen, including video-game footage and clips taken from films, cartoons or programmes. document: a photographed page, letter, form, "
+    "game screen, including video-game footage and clips taken from cinema films, cartoons or programmes. document: a photographed page, letter, form, "
     "receipt or label, where text is the subject. forwarded_or_meme: a joke image, advert, viral clip or anything made by "
     "strangers to be passed around. other: none of these. When kind is screenshot, screen_recording, document or "
     "forwarded_or_meme, interest must be 1.\n"
     "For photos, also score 'feeling' and 'humour' from 1 to 5, as strictly. feeling: how warm, tender or moving it is: "
     "1 = none (a view, an object), 2 = a friendly but ordinary pose, 3 = some warmth (a cuddle, a proud smile), "
-    "4 = clearly loving or touching, 5 = a picture the family would treasure for ever (a newborn held for the first "
+    "4 = clearly loving or touching, 5 = a picture to treasure for ever (a newborn held for the first "
     "time, a grandparent's embrace). humour: how funny or playful: 1 = not at all, which is most photos, 3 = playful "
     "(a pulled face, dressing up), 5 = laugh-out-loud (a mishap, a perfectly timed reaction)."
 )
@@ -141,7 +141,7 @@ def jobs_for(con: sqlite3.Connection, root: Path, media: sqlite3.Row) -> list[di
         "SELECT f.t, f.x, f.y, f.w, f.h, CASE WHEN p.hidden THEN NULL ELSE p.name END AS name "
         "FROM faces f LEFT JOIN people p ON p.id = f.person_id WHERE f.media_id = ?", (mid,)).fetchall()
     when = datetime.fromisoformat(media["captured_at"])
-    source = "received through WhatsApp" if media["origin"] == "whatsapp" else "from the family's own phone or camera"
+    source = "received through WhatsApp" if media["origin"] == "whatsapp" else "from their own phone or camera"
     names = sorted({f["name"] for f in faces if f["name"]})
     who = f"People recognised by face (their names are written on the frames): {', '.join(names)}.\n" if names else ""
 
@@ -208,9 +208,9 @@ def store(con: sqlite3.Connection, result: dict, model: str) -> None:
 
 def for_media(con: sqlite3.Connection) -> dict[int, dict]:
     """One merged description per file: the highest interest of its parts, summaries joined,
-    and 'junk' when it is not this family's own footage. A file is only junk if the model
+    and 'junk' when it is not their own footage. A file is only junk if the model
     both labelled it so and found it dull, and nobody you named is in it: one wrong label
-    must not throw away a real family moment."""
+    must not throw away a real moment."""
     known = {r[0] for r in con.execute(
         "SELECT DISTINCT f.media_id FROM faces f JOIN people p ON p.id = f.person_id WHERE p.name IS NOT NULL AND NOT p.hidden")}
     parts: dict[int, list[dict]] = {}

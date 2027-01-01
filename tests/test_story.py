@@ -32,7 +32,7 @@ def test_script_is_written_from_what_was_said(film, monkeypatch):  # noqa: F811
     proj, con, first = film
     asked = []
     monkeypatch.setattr(llm, "chat", fake_model(asked))
-    proj.settings.update(telling="story", brief="Present it like a documentary.")
+    proj.settings.update(telling="story", exact_cuts=False, brief="Present it like a documentary.")
     notes = []
     result = script.write(con, proj.settings, "Present it like a documentary.", note=notes.append)
     assert result["candidates"] == 1 and len(result["passages"]) == 1  # the two pieces were joined; the made-up lines dropped

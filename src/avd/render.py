@@ -223,7 +223,7 @@ def _spaced_text(draw, centre_x: float, y: float, text: str, font, spacing: floa
 
 def pick_end_photo(con: sqlite3.Connection, settings: dict) -> str | None:
     """The photo for the end card: yours if chosen, otherwise a sharp group photo with
-    the most main characters in it, favouring the end of the year."""
+    the most main characters in it, favouring the latest."""
     if settings.get("end_photo"):
         row = con.execute("SELECT path FROM media WHERE id = ?", (settings["end_photo"],)).fetchone()
         if row:

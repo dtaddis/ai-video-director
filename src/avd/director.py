@@ -4,7 +4,7 @@ should be about.
 
 It works in two passes so that a model with a modest context window can do it.
 First each event is read on its own: it gets a title, a one-line summary, an
-importance, and a rating for every candidate moment. Then the whole year is laid
+importance, and a rating for every candidate moment. Then everything filmed is laid
 out as one line per event, and each event is given its share of the film.
 
 The model only ever chooses between moments the signal analysis proposed, so
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import edit, llm, understand
+from .script import spell
 
 CATEGORIES = ["birthday", "celebration_or_festival", "trip_or_holiday", "school_or_performance", "milestone_or_first",
               "day_out", "everyday_life", "other"]
@@ -32,7 +33,7 @@ EVENT_SCHEMA = llm.obj(
     why={"type": "string"},
     ratings={"type": "array", "items": llm.obj(id={"type": "string"}, rating={"type": "integer", "minimum": 1, "maximum": 5})},
 )
-YEAR_SCHEMA = llm.obj(
+FILM_SCHEMA = llm.obj(
     story={"type": "string"},
     headline={"type": "array", "items": {"type": "integer"}},
     reasons={"type": "array", "items": llm.obj(id={"type": "integer"}, why={"type": "string"})},
@@ -40,9 +41,9 @@ YEAR_SCHEMA = llm.obj(
 )
 # An event's share of the film by the place the director gave it.
 HEADLINE, LEFT_OUT = 10.0, 0.0
-RULES_VERSION = "4"  # bump when the instructions below change, so stored answers are not reused
+RULES_VERSION = "5"  # bump when the instructions below change, so stored answers are not reused
 
-EVENT_SYSTEM = """You are helping a family choose the highlights for their film of the year.
+EVENT_SYSTEM = """You are helping someone choose what goes into a film made from their own footage. It can be any kind of film: a family's highlights, a trip, a wedding, a day out, or a short film with a made-up story.
 {brief}
 You are given ONE event: a continuous stretch of recording on one day. Each video and photo has a description written by a vision model, the words that were said (with the speaker where known; a speaker marked 'behind the camera' is the person filming, heard but never in the picture, so never one of the people described as seen), the sounds heard other than speech (laughter, shrieks, cheering), and candidate moments with ids like m3. A candidate marked 'moment' was looked at frame by frame and is cut around something happening: the action, then the reaction to it.
 
@@ -50,32 +51,34 @@ Reply with:
 - title: at most 6 words and specific to what happened ("Sixth birthday party at home", "Learning to ride without stabilisers"), never generic ("Family time"). Say "first" only if the words spoken or the descriptions say it was a first time.
 - summary: one sentence saying what happened. Describe only what the descriptions and speech support; do not embroider.
 - category: the best fit. Use school_or_performance only for school, nursery, a class, a show or a recital.
-- importance: how much this event belongs in the film of the year. Be strict: in a whole year only a handful of events are a 5, and most are a 2 or a 3.
-  5 = a defining occasion: a birthday party, Christmas Day, a wedding or graduation, a big trip away, a show or ceremony someone in the family took part in.
+- importance: how much this event belongs in the film. When the notes above say what the film is about, judge by that first: footage the film is about is a 4 or a 5. Otherwise use this scale, and be strict: among many events only a handful are a 5, and most are a 2 or a 3.
+  5 = a defining occasion: a birthday party, Christmas Day, a wedding or graduation, a big trip away, a show or ceremony one of them took part in.
   4 = a memorable day out or a special visit, or a real achievement that is clearly shown or spoken about.
   3 = an ordinary day with real character: something funny, sweet or new.
   2 = routine: a pleasant but unremarkable outing, meal or bit of play.
   1 = nothing worth showing: errands, objects, screens, accidental or empty recordings.
 - why: one short sentence, at most 15 words, on why it gets that importance.
-- ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion (the first rip of the wrapping paper and the face that follows). Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating."""
+- ratings: rate EVERY candidate moment from 1 to 5. Favour moments where something happens: laughter, a reaction, an attempt at something, a funny or touching line, the key instant of the occasion (the first rip of the wrapping paper and the face that follows). Rate speech by what is said, not just that someone speaks. When several moments show the same thing, give only the best a high rating. When the film tells a made-up story, favour the moments that tell it in character, the best take of each, and give a 1 to "Action!", "Cut!", directions to the actors and talk about the filming, unless the notes ask for bloopers."""
 
-YEAR_SYSTEM = """You are planning a family's film of the year, about {minutes:.0f} minutes long.
+FILM_SYSTEM = """You are planning a film about {length} long, made from someone's own footage: {span}.
 {brief}
-Below is every event of the year, one per line, in date order: id | date | title | category | importance | amount of material | summary.
+Below is every event filmed, one per line, in date order: id | date | title | category | importance | amount of material | summary.
 
 Reply with:
-- story: two or three sentences describing the arc of this family's year as the film should tell it. Mention only things that appear in the list; do not invent scenes.
-- headline: the ids of the {n_head} or so events that define this year. They get the most screen time. Prefer real occasions (birthdays, Christmas, holidays away, performances, ceremonies, achievements) and spread them across the year rather than choosing several from the same week.
-- reasons: for each headline event, its id and why it defines the year, in at most 12 words.
+- story: two or three sentences describing the arc of the film as it should be told. Follow the notes above where they say what it is about. Mention only things that appear in the list or the notes; do not invent scenes.
+- headline: the ids of the events that define this film, {n_head} at most. They get the most screen time. Prefer what the notes above say the film is about, then real occasions (birthdays, Christmas, holidays away, performances, ceremonies, achievements), and spread them across the time covered rather than choosing several from close together.
+- reasons: for each headline event, its id and why it defines the film, in at most 12 words.
 - leave_out: the ids of events that should not appear at all: errands, screens, objects, dull or accidental recordings.
 Every other event gets a share that follows its importance. An id must not be in both lists."""
+
+
 @dataclass
 class Dossier:
     event_id: int
     text: str
     moments: dict[str, edit.Candidate] = field(default_factory=dict)
     day: str = ""  # the event's date, for showing progress
-    line: str = ""  # material summary for the year pass
+    line: str = ""  # material summary for the pass over every event
 
     def digest(self, salt: str) -> str:
         return hashlib.sha1((salt + self.text).encode()).hexdigest()
@@ -85,12 +88,20 @@ def _clock(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
+def _span(first: str, last: str) -> str:
+    """The time the footage covers, in words, so the model knows a day's filming from a year's."""
+    a, b = datetime.fromisoformat(first), datetime.fromisoformat(last)
+    if a.date() == b.date():
+        return f"all filmed on one day, {a:%d %B %Y}"
+    return f"filmed over {(b.date() - a.date()).days + 1} days, from {a:%d %B %Y} to {b:%d %B %Y}"
+
+
 def _brief(settings: dict, con: sqlite3.Connection | None = None) -> str:
-    """What the family told us: who they are, the mood they want, and who matters most."""
+    """What the person making the film told us: what it is about, the mood they want, and who matters most."""
     lines = []
     brief = (settings.get("brief") or "").strip()
     if brief:
-        lines.append(f"About the family, in their own words: {brief}")
+        lines.append(f"About this film, in the words of the person making it: {brief}")
     mood = (settings.get("mood") or "").strip()
     if mood:
         lines.append(f"The mood they want for the film: {mood}. Let it guide which moments you favour.")
@@ -262,7 +273,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                                 (c.media_id, c.role, round(c.src_in, 1), int(min(5, max(1, r.get("rating", 3))))))
             con.commit()
 
-    # The whole year at once: one line per event.
+    # Everything at once: one line per event.
     rows = con.execute("SELECT a.event_id, a.data, e.t0 FROM events_ai a JOIN events e ON e.id = a.event_id ORDER BY e.t0").fetchall()
     material = {d.event_id: d.line for d in todo}
     lines = []
@@ -275,11 +286,11 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
         if progress:
             progress(1.0, "Every event read")
         if stage:
-            stage("year")
+            stage("weigh")
         try:
-            n_head = max(3, min(12, round(len(lines) * 0.06)))
-            reply = _ask(ep, YEAR_SYSTEM.format(brief=brief, minutes=float(settings["target_minutes"]), n_head=n_head),
-                         "\n".join(lines), YEAR_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)), think=think)
+            n_head = min(len(lines), max(3, min(12, round(len(lines) * 0.06))))
+            reply = _ask(ep, FILM_SYSTEM.format(brief=brief, length=spell(float(settings["target_minutes"])), span=_span(rows[0]["t0"], rows[-1]["t0"]), n_head=n_head),
+                         "\n".join(lines), FILM_SCHEMA, max_tokens=900 + 4 * len(lines), num_ctx=min(65536, 6144 + 90 * len(lines)), think=think)
             story = reply.get("story") or ""
             reasons = {int(x.get("id", -1)): (x.get("why") or "").strip() for x in reply.get("reasons") or [] if str(x.get("id", "")).lstrip("-").isdigit()}
             importance_of = {r["event_id"]: json.loads(r["data"])["importance"] for r in rows}
@@ -293,7 +304,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
                 weights[int(event_id)] = HEADLINE
         except Exception as exc:
             failed += 1
-            problem = f"The year could not be weighed up ({type(exc).__name__}: {exc}); each event's own importance was used instead."
+            problem = f"The events could not be weighed up ({type(exc).__name__}: {exc}); each event's own importance was used instead."
     for r in rows:
         importance = json.loads(r["data"])["importance"]
         # Below the headline events, each event's own importance sets its share: a defining
@@ -309,7 +320,7 @@ def direct(con: sqlite3.Connection, root: Path, settings: dict, progress: Callab
     dropped = len(left_out)
     if note:
         if story:
-            note(f"The story of the year: {story}")
+            note(f"The story: {story}")
         for e in titles:
             if final.get(e) == HEADLINE:
                 note(f"Headline: {days[e]} {titles[e]}" + (f". {reasons[e]}" if reasons.get(e) else ""))
@@ -357,7 +368,7 @@ def guidance(con: sqlite3.Connection) -> dict | None:
 def apply(cands: list[edit.Candidate], g: dict) -> list[edit.Candidate]:
     """Rescore candidates: the director's rating counts for most, then the vision model's
     interest in the clip, with the measured quality as the tie-breaker. Anything that is
-    not this family's own footage (a meme, a forward, a screenshot) is dropped, unless
+    not their own footage (a meme, a forward, a screenshot) is dropped, unless
     you pinned it yourself."""
     out = []
     for c in cands:

@@ -1,4 +1,4 @@
-"""Planning with Claude: words only, never pictures; the key stays out of the project."""
+"""Planning with Claude or OpenAI: words only, never pictures; the key stays out of the project."""
 import json
 import sys
 import types
@@ -99,7 +99,7 @@ def test_claude_reads_the_whole_trip_at_once(film, claude, monkeypatch):  # noqa
     asked = []
     chat = fake_model(asked)
     monkeypatch.setattr(llm, "chat", lambda ep, *a, **kw: (asked.append(ep.provider), chat(ep, *a, **kw))[1])
-    proj.settings.update(telling="story", planner_provider="claude")
+    proj.settings.update(telling="story", exact_cuts=False, planner_provider="claude")
     result = script.write(con, proj.settings, "A documentary.")
     assert result["parts"] == 1 and result["model"] == "claude-opus-5-5"
     assert "claude" in asked
@@ -131,7 +131,7 @@ def test_the_key_stays_out_of_the_project(film, claude, tmp_path):  # noqa: F811
 def test_full_script_shot_by_shot(film, monkeypatch):  # noqa: F811
     proj, con, first = film
     monkeypatch.setattr(llm, "chat", fake_model([]))
-    proj.settings.update(telling="story")
+    proj.settings.update(telling="story", exact_cuts=False)
     proj.save()
     script.write(con, proj.settings, "x")
     from avd import edit
@@ -223,7 +223,7 @@ def test_openai_reads_the_whole_trip_at_once(film, openai, monkeypatch):  # noqa
     asked = []
     chat = fake_model(asked)
     monkeypatch.setattr(llm, "chat", lambda ep, *a, **kw: (asked.append(ep.provider), chat(ep, *a, **kw))[1])
-    proj.settings.update(telling="story", planner_provider="openai", openai_model="gpt-6.1")
+    proj.settings.update(telling="story", exact_cuts=False, planner_provider="openai", openai_model="gpt-6.1")
     result = script.write(con, proj.settings, "A documentary.")
     assert result["parts"] == 1 and result["model"] == "gpt-6.1" and "openai" in asked
 

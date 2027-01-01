@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS events_ai (
     event_id INTEGER PRIMARY KEY,    -- what the planning model made of an event
     digest TEXT,                     -- fingerprint of what it was shown, to avoid asking twice
     data TEXT NOT NULL,              -- JSON: title, summary, category, importance
-    weight REAL                      -- its share of the film, set when the whole year is weighed up
+    weight REAL                      -- its share of the film, set when all the events are weighed up
 );
 CREATE TABLE IF NOT EXISTS moments_ai (
     media_id INTEGER NOT NULL,       -- the planning model's rating of one candidate moment
@@ -170,6 +170,15 @@ CREATE TABLE IF NOT EXISTS looks (
     t1 REAL NOT NULL,
     data TEXT NOT NULL,              -- JSON: framing, camera, and the beats: [{t, kind, what, who, strength}]
     model TEXT,
+    PRIMARY KEY (media_id, t0)
+);
+CREATE TABLE IF NOT EXISTS watched (
+    media_id INTEGER NOT NULL,       -- what the vision model on this computer saw, watching a clip from end to end (see eyes)
+    t0 REAL NOT NULL,
+    t1 REAL NOT NULL,
+    data TEXT NOT NULL,              -- JSON: [{t, what}]
+    model TEXT,
+    asked TEXT,                      -- fingerprint of its instructions
     PRIMARY KEY (media_id, t0)
 );
 CREATE TABLE IF NOT EXISTS face_labels (

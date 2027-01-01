@@ -1,7 +1,7 @@
 [project]
 name = "ai-video-director"
 version = "0.1.0"
-description = "Turns a year of family photos and videos into a highlights film, entirely on your own machine."
+description = "Turns your photos and videos into a finished film, entirely on your own machine."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<3.13"
